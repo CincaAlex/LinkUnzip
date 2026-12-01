@@ -8,7 +8,7 @@
 // Node has fetch and DecompressionStream like the browser; only the folder is different (plain
 // files here, a folder handle in the extension).
 //
-// `--only=swap,ifrange,stream,password,inner,top,sample,selection` runs just those groups.
+// `--only=swap,ifrange,stream,password,inner,top,sample,selection,running` runs just those groups.
 
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -1234,6 +1234,52 @@ async function waitForServer() {
   throw new Error(`the Range server on port ${PORT} did not start`);
 }
 
+/**
+ * The engine's own record of what runs: a second request under the same id keeps its entry when
+ * the first one ends, and hello names what still runs (the background counts those as alive after
+ * a restart of its worker).
+ */
+async function checkRunning() {
+  const replies = [];
+  let e;
+  await new Promise((resolve) => {
+    e = createEngine({
+      post: (m) => {
+        replies.push(m);
+        if (m.type === "error" && m.id === "twin") {
+          // The first read failed; the second one, same id, still runs. (Looked at just after
+          // the post: the error is posted before the failed read tidies up.)
+          queueMicrotask(() => {
+            check(e.busy, "running: a second read under the same id stays known when the first one ends");
+            e.handle({ type: "hello" });
+          });
+        }
+        if (m.type === "inspected") resolve();
+      },
+      openSink: async (t) => nodeSink(t),
+    });
+    e.handle({ type: "inspect", id: "twin", url: `${BASE}/no-such-file.zip`, credentials: "omit" });
+    e.handle({ type: "inspect", id: "twin", url: `${BASE}/many.zip`, credentials: "omit" });
+  });
+  const hello = replies.find((m) => m.type === "hello");
+  check(hello?.running?.includes("twin"), `running: hello names the read still going (${JSON.stringify(hello?.running)})`);
+  check(!e.busy, "running: nothing left once both reads ended");
+
+  const root = tempDir("running");
+  const done = new Promise((resolve) => {
+    const x = createEngine({
+      post: (m) => {
+        if (m.type === "hello") check(m.running.includes("r:x"), `running: hello during an extraction names it (${JSON.stringify(m.running)})`);
+        if (final(m)) resolve(m);
+      },
+      openSink: async () => nodeSink(root),
+    });
+    x.handle({ type: "extract", id: "r:x", url: `${BASE}/small.zip`, target: { key: "x" }, jobs: 2, credentials: "omit" });
+    x.handle({ type: "hello" });
+  });
+  check((await done).type === "done", "running: that extraction still finishes");
+}
+
 async function main() {
   const server = spawn("python", [path.join(here, "range_server.py"), DATA, String(PORT)], { stdio: ["ignore", "ignore", "ignore"] });
   try {
@@ -1248,6 +1294,7 @@ async function main() {
     if (wanted("top")) await checkTopFolder();
     if (wanted("sample")) checkSample();
     if (wanted("selection")) await checkSelection();
+    if (wanted("running")) await checkRunning();
     if (!wanted("rest")) return;
 
     // Ordinary archives: small (stored + deflate + unicode), streamed (data descriptors), many files.

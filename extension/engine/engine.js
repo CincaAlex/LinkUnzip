@@ -225,7 +225,8 @@ export function createEngine({ post, openSink, version = "0", indexCache = null 
     } catch (e) {
       fail(id, e, url);
     } finally {
-      running.delete(id);
+      // A second read under the same id may have started meanwhile: its entry stays.
+      if (running.get(id) === ctl) running.delete(id);
     }
   }
 
@@ -299,7 +300,7 @@ export function createEngine({ post, openSink, version = "0", indexCache = null 
         fail(m.id, e, m.url);
       }
     } finally {
-      running.delete(m.id);
+      if (running.get(m.id) === ctl) running.delete(m.id);
     }
   }
 
@@ -311,7 +312,7 @@ export function createEngine({ post, openSink, version = "0", indexCache = null 
     handle(m) {
       switch (m?.type) {
         case "hello":
-          return post({ type: "hello", version, protocol: PROTOCOL, features: FEATURES, os: "browser", engine: "browser", downloads_dir: "" });
+          return post({ type: "hello", version, protocol: PROTOCOL, features: FEATURES, os: "browser", engine: "browser", downloads_dir: "", running: [...running.keys()] });
         case "inspect":
           return inspect(m);
         case "extract":

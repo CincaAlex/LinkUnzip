@@ -281,7 +281,11 @@ main > :first-child,
 #settings > :first-child {
   margin-top: 10px;
 }
-main > :last-child,
+/* Room under the last card. On main as padding, not as the last child's margin: that child can be
+   hidden (the start screen's list of zip links on the page, when there are none). */
+main {
+  padding-bottom: 12px;
+}
 #settings > :last-child:not(.actions) {
   margin-bottom: 12px;
 }
@@ -1221,6 +1225,66 @@ body.settings-open #actions-slot {
   align-items: center;
   gap: 6px;
 }
+/* Which archives it opens, under the link box: a few, then all of them when opened. */
+.works-with {
+  border-top: 1px solid var(--border);
+  padding: 8px 0 6px;
+  font-size: 12px;
+}
+.works-with summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  list-style: none;
+}
+.works-with summary::-webkit-details-marker {
+  display: none;
+}
+.works-all {
+  margin-left: auto;
+  color: var(--muted);
+  text-decoration: underline;
+}
+.works-all::after {
+  content: " ▾";
+}
+.works-with[open] .works-all::after {
+  content: " ▴";
+}
+.works-all[data-new]::before {
+  top: -2px;
+  right: -9px;
+}
+.fmt-chip {
+  display: inline-block;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  padding: 0 6px;
+  font: 400 11.5px/1.6 var(--mono);
+  color: var(--text);
+}
+.fmt-groups {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+.fmt-title {
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+.fmt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+/* Not read yet: drawn dashed and dim, so nobody takes it for working. */
+.soon .fmt-chip {
+  border-style: dashed;
+  color: var(--muted);
+}
+
 /* Paste and Inspect: small next to the link, so the box keeps its room. */
 .url-row button.btn.small {
   flex: none;

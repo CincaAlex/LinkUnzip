@@ -7,6 +7,34 @@ keeps its older version until the next full release.
 
 ## Unreleased
 
+## 1.4.2 - 2026-12-01 (extension only)
+
+### Added
+- **Works with**: the popup's start screen and the welcome page list the archives LinkUnzip opens:
+  zips, including over 4 GB, password zips and zips inside zips, and zips under another name
+  (.jar, .apk, .docx, .xlsx, .pptx, .whl, .epub, .vsix). The ones coming next (.7z, .rar, .tar,
+  .tar.gz, .gz, .iso) are shown apart, so nobody takes them for working yet.
+
+### Fixed
+- A finished extraction could be marked "LinkUnzip was interrupted" when Chrome restarted the
+  extension's background worker at the wrong moment, and a long quiet step (Resume checking the
+  files already there) could be taken for a lost job.
+- Two clicks on Start, or Resume while a run was still going, could start two extractions into one
+  folder; Stop then reached only one of them.
+- A late reply could move a finished or ready zip to an error, and one question's error could
+  answer another.
+- Cancel while the index was still being read now stops that download too.
+- *Allow every site* now shows up without reopening the popup after a connection error.
+- The preview no longer shows the previous file when you move on quickly with Next.
+- A caught .zip download offers *Continue Download* from the start, and Cancel also cancels the
+  paused download.
+- *Grid* and *Sample* on a file list you haven't clicked use the whole zip, not its first folder.
+- The LinkUnzip window no longer stays blank while it starts an extraction handed over from the
+  toolbar popup.
+- A saved folder Chrome never answers about no longer makes Start do nothing: LinkUnzip asks you to
+  choose the folder again.
+- The popup keeps a margin under its last card.
+
 ## 1.4.1 - 2026-11-24 (extension only)
 
 ### Added

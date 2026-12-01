@@ -555,9 +555,11 @@ async function showBlob(info, ctl, stats, kind) {
  * the player asks for is downloaded); a compressed one plays from its start.
  */
 async function showStreamed(info, kind) {
+  const mine = current;
   const r = await send("previewStream", { source: info.source, entry: info.entry, mime: MIME[extOf(path)] || "application/octet-stream", password: info.password });
   if (!r?.ok) throw new Error(r?.error || "the preview couldn't start");
-  const mine = current;
+  // Moved on meanwhile: this address is nobody's.
+  if (current !== mine) return send("previewDone", { token: r.token });
   mine.token = r.token;
   const name = safeName(fileName(path));
   let el;
@@ -649,6 +651,7 @@ async function show(force = false) {
   announce(t("Loading"));
 
   const r = await send("entry", { id: jobId, path });
+  if (current?.ctl !== ctl) return; // moved on to another file meanwhile
   if (!r?.ok) {
     card(t("Can't show this file"), h("p", { class: "muted" }, r?.error?.message || t("That zip is no longer open in LinkUnzip. Open it again from the popup.")));
     return;

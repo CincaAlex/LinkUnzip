@@ -253,10 +253,19 @@ function onEngineMessage(msg) {
     engineInfo = { ...msg, version: chrome.runtime.getManifest().version };
     for (const w of engineWaiters) w();
     engineWaiters = [];
+    // A page that reconnects after a restart of this worker names the jobs it still runs: they
+    // aren't lost, however long they stay quiet (restore).
+    ready.then(() => {
+      for (const id of msg.running || []) {
+        const job = jobs.get(id.split(":")[0]);
+        if (job) job.seenAt = Date.now();
+      }
+    });
     persist();
     return;
   }
-  onReply(msg);
+  // Not before the saved jobs are back (restore): a reply for one of them would be lost.
+  ready.then(() => onReply(msg));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -389,7 +398,8 @@ async function askAboutJob(job, message, accepts) {
   if (reply.type === "error" && reply.code === "unknown_job") {
     const again = await ask(
       { type: "inspect", id: job.id, url: job.url, inner: job.inner, credentials: await credentialsFor(job) },
-      (m) => m.id === job.id && (m.type === "inspected" || m.type === "error"),
+      // Another question's unknown_job is that question's own to answer.
+      (m) => m.id === job.id && (m.type === "inspected" || (m.type === "error" && m.code !== "unknown_job")),
       120_000,
     );
     if (again.type !== "inspected") return again;
@@ -422,6 +432,9 @@ function onReply(msg) {
   if (msg.type === "error" && msg.code === "unknown_job") return;
   // A quiet second read of the index (askAboutJob) must not move the job back.
   if (msg.type === "inspected" && job.phase !== "inspecting") return;
+  // An extraction's messages count only while it runs, an error about the index only while it is
+  // read: a late one (after a timeout, a restart or a new run) must not move the job.
+  if (msg.id.endsWith(":x") ? job.phase !== "extracting" : msg.type === "error" && job.phase !== "inspecting") return;
 
   switch (msg.type) {
     case "index_progress":
@@ -441,14 +454,10 @@ function onReply(msg) {
       job.output = msg.output;
       break;
     case "progress":
-      job.phase = job.phase === "extracting" || job.phase === "ready" ? "extracting" : job.phase;
       job.progress = msg;
       updateBadge(job);
-      if (job.phase === "extracting") {
-        syncDownloadUi();
-        return persist(false);
-      }
-      break;
+      syncDownloadUi();
+      return persist(false);
     case "done":
       job.phase = "done";
       job.result = msg;
@@ -833,13 +842,14 @@ async function defaultTarget(name) {
 }
 
 /** Start looking at a URL: creates the job and asks the engine to read the zip's index. */
-async function startInspect({ url, pageUrl = "", shared = null }, fromShare = false) {
+async function startInspect({ url, pageUrl = "", shared = null, caught = null }, fromShare = false) {
   await ready;
   const id = `j${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const name = fileNameFromUrl(url);
   // `shared`: ticks from a share link, set once the index is read (applyShared). `fromShare`:
   // the link came from a share link (fromSite), so the login waits for the user (credentialsFor).
-  const job = { id, url, pageUrl, name, phase: "inspecting", createdAt: Date.now(), ...(shared ? { shared } : {}), ...(fromShare ? { fromShare } : {}), ...(await defaultTarget(name)) };
+  // `caught`: the browser's own download of it, paused (downloads.onCreated).
+  const job = { id, url, pageUrl, name, phase: "inspecting", createdAt: Date.now(), ...(shared ? { shared } : {}), ...(fromShare ? { fromShare } : {}), ...(caught ? { caught } : {}), ...(await defaultTarget(name)) };
   jobs.set(id, job);
   await setCurrent(id);
 
@@ -900,19 +910,21 @@ async function startExtract({ id, output, target, include = [], select, connecti
   const job = jobs.get(id);
   if (!job) return { ok: false, error: t("That zip is no longer open in LinkUnzip.") };
   const settings = await getSettings();
+  // A second click on Start, or Resume while the run still goes: one run per job.
+  if (running(job)) return { ok: true };
   // Never stored with the job: the password stays in this worker's memory.
   if (password) passwords.set(id, password);
   job.lastExtract = { id, output, target, include, select, connections, force, stream };
   job.startedAt = Date.now();
   job.stream = stream;
   job.progress = null;
-  job.error = null;
 
   if (!target) return { ok: false, error: t("Choose a folder to extract into.") };
   if (target.key === "helper") return startWithHelper(job, { target, include, select, connections, force, stream, settings });
   job.via = "engine";
   job.target = target;
   job.output = output || job.output;
+  job.error = null;
   job.phase = "extracting";
   const ok = await toEngine({
     type: "extract",
@@ -942,6 +954,7 @@ async function startExtract({ id, output, target, include = [], select, connecti
  */
 async function startWithHelper(job, { target, include, select, connections, force, stream, settings }) {
   const helper = await ensureHost();
+  if (running(job)) return { ok: true };
   const route = engineFor(job, settings, helper);
   if (route.via !== "helper") {
     job.phase = job.report ? "ready" : job.phase;
@@ -952,6 +965,7 @@ async function startWithHelper(job, { target, include, select, connections, forc
   job.via = "helper";
   job.target = target;
   job.output = path;
+  job.error = null;
   job.phase = "extracting";
   const ok = sendToHost({
     type: "extract",
@@ -1207,6 +1221,7 @@ const commands = {
     const downloadId = job?.caught?.downloadId;
     if (downloadId == null) return { ok: false };
     await chrome.downloads.resume(downloadId).catch(() => {});
+    job.caught = null; // so dismiss doesn't cancel it again
     return commands.dismiss({ id });
   },
   async preview({ id, path }) {
@@ -1235,6 +1250,11 @@ const commands = {
   },
   async dismiss({ id }) {
     await ready;
+    // A read of the index still going stops (it runs under the plain id; nothing else does).
+    enginePort?.postMessage({ type: "cancel", id });
+    // Closed instead of Continue Download: the paused download of it goes too.
+    const job = jobs.get(id);
+    if (job) await dropCaughtDownload(job);
     forget(id);
     const { current } = await chrome.storage.session.get("current");
     if (current === id) {
@@ -1372,8 +1392,6 @@ chrome.downloads.onCreated.addListener(async (item) => {
   // popup offers to continue it. It is cancelled once LinkUnzip extracted the files.
   await chrome.downloads.pause(item.id).catch(() => {});
   // ... and show what LinkUnzip would do with it instead.
-  const job = await startInspect({ url: item.url, pageUrl: item.referrer });
-  job.caught = { downloadId: item.id };
-  persist();
+  await startInspect({ url: item.url, pageUrl: item.referrer, caught: { downloadId: item.id } });
   await showPopup();
 });

@@ -11,18 +11,15 @@
 // The real runs use a copy of the extension with every site allowed (a test can't click Chrome's
 // permission prompt); the manifest itself is checked to ask for no site at install.
 
-import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 import { downloadsName } from "../../extension/engine/dl-sink.js";
 import { FEATURES } from "../../extension/engine/engine.js";
+import { CHROME, EXT, EXT_ID, ROW, buttonLabels, clickButton, clickRow, fromMore, listFiles, openFolderRow, root, rowNames, serve, sha256, sleep, stopServers, text, waitFor, waitForPort } from "./lib.mjs";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(here, "..", "..");
 const require = createRequire(`${process.env.E2E_MODULES || root}/`);
 const puppeteer = require("puppeteer-core");
 
@@ -34,16 +31,11 @@ const SHOTS = process.argv.includes("--shots")
   : path.join(WORK, "shots");
 // --stubs-only: just the load checks and the stubbed views (quick, no local servers needed).
 const STUBS_ONLY = process.argv.includes("--stubs-only");
-const CHROME = process.env.CHROME || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
-const EXT = path.join(root, "extension");
-const EXT_ID = "mgmhodmhlmedihmpiofacdffdekaehhk";
 const FAST = 8090;
 const SLOW = 8091;
 const NORANGE = 8092;
 
 fs.mkdirSync(SHOTS, { recursive: true });
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const servers = [];
 let failures = 0;
 let lastPopup = null;
 let lastWorker = null;
@@ -87,39 +79,10 @@ function verifyDownloads(folder, kind, only = null) {
   return { ok: bad === 0 && extra === 0, last: `${files.length - bad}/${files.length} files right${extra ? `, ${extra} more than wanted` : ""}` };
 }
 
-function sha256(file) {
-  return require("node:crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-}
-
 /** A copy of `<kind>.zip` under another name, so each run gets its own Downloads folder. */
 function zipCopy(kind, name) {
   fs.copyFileSync(path.join(DATA, `${kind}.zip`), path.join(DATA, name));
   return name;
-}
-
-function serve(port, { mbps = 0, rangeless = false } = {}) {
-  const args = rangeless
-    ? ["-m", "http.server", String(port), "--bind", "127.0.0.1"]
-    : [path.join(root, "tools", "range_server.py"), DATA, String(port)];
-  const child = spawn("python", args, {
-    cwd: DATA,
-    env: { ...process.env, MBPS: String(mbps), PYTHONUNBUFFERED: "1" },
-    stdio: "ignore",
-  });
-  servers.push(child);
-  return child;
-}
-
-async function waitForPort(port) {
-  for (let i = 0; i < 50; i++) {
-    try {
-      await fetch(`http://127.0.0.1:${port}/small.zip`, { method: "HEAD" });
-      return;
-    } catch {
-      await sleep(100);
-    }
-  }
-  throw new Error(`server on ${port} did not start`);
 }
 
 async function shot(page, name) {
@@ -325,14 +288,13 @@ async function setFolderField(page, value) {
   }, value);
 }
 
-const text = (page, sel) => page.$eval(sel, (el) => el.textContent).catch(() => null);
 
 async function run() {
   if (!STUBS_ONLY) {
     if (!fs.existsSync(path.join(DATA, "small.zip"))) throw new Error(`no small.zip in ${DATA} (python tools/make_test_zips.py all-small --out <data>)`);
-    serve(FAST);
-    serve(SLOW, { mbps: 0.4 });
-    serve(NORANGE, { rangeless: true });
+    serve(FAST, DATA);
+    serve(SLOW, DATA, { mbps: 0.4 });
+    serve(NORANGE, DATA, { rangeless: true });
     await Promise.all([FAST, SLOW, NORANGE].map(waitForPort));
   }
 
@@ -525,18 +487,6 @@ async function run() {
   }
 }
 
-/** Click the button whose text is exactly `label`. */
-async function clickButton(page, label) {
-  const handle = await page.evaluateHandle(
-    (l) => [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === l && b.checkVisibility()) || null,
-    label,
-  );
-  const el = handle.asElement();
-  if (!el) throw new Error(`no button "${label}"`);
-  await el.click();
-}
-
-const buttonLabels = (page) => page.$$eval("button", (bs) => bs.filter((b) => !b.hidden).map((b) => b.textContent.trim()));
 
 async function stubbedViews(browser) {
   const session = (job, engineInfo = ENGINE_INFO) => ({ jobs: { [job.id]: job }, current: job.id, engineInfo, hostError: null });
@@ -812,40 +762,12 @@ async function themeSwitch(browser, session) {
   );
 }
 
-// The file list is a tree: a row's name, with "/" after a folder's, as the tests name them.
-const rowNames = (page) =>
-  page.$$eval(".fl-node", (els) =>
-    els.filter((e) => e.checkVisibility()).map((e) => e.querySelector(":scope > .fl-row .fl-name").textContent + (e.hasAttribute("aria-expanded") ? "/" : "")),
-  );
 const flText = (page, sel) => page.$eval(sel, (el) => el.textContent).catch(() => "");
 
-/** The visible tree row named `n` (folders end in "/"), as a page expression. */
-const ROW = (n) =>
-  `[...document.querySelectorAll(".fl-node")].find((e) => e.checkVisibility() && e.querySelector(":scope > .fl-row .fl-name").textContent + (e.hasAttribute("aria-expanded") ? "/" : "") === ${JSON.stringify(n)})`;
-
-/** Tick or untick the file-list row named `name`. */
-const clickRow = (page, name) => page.evaluate(`${ROW(name)}.querySelector(":scope > .fl-row .fl-tick").click()`);
-
-/** Open a folder row in place, and wait for its rows. */
-async function openFolderRow(page, name) {
-  await page.evaluate(`${ROW(name)}.querySelector(":scope > .fl-row .fl-name").click()`);
-  await waitFor(page, `(() => { const r = ${ROW(name)}; return r?.getAttribute("aria-expanded") === "true" && r.querySelector(":scope > .fl-kids").childElementCount > 0; })()`);
-}
 const rowState = (page, name) => page.evaluate(`${ROW(name)}.getAttribute("aria-checked")`);
 const kidCount = (page, name) => page.evaluate(`${ROW(name)}.querySelectorAll(":scope > .fl-kids > .fl-node").length`);
 
-const waitFor = (page, fn, arg) =>
-  page.waitForFunction(fn, { timeout: 8000 }, arg).catch((e) => {
-    throw new Error(`${e.message} waiting for ${arg === undefined ? fn : JSON.stringify(arg)}`);
-  });
 const waitTotals = (page, prefix) => waitFor(page, (p) => (document.querySelector(".fl-totals")?.textContent || "").startsWith(p), prefix);
-
-/** A command in the file list's More menu (Select all, Select none, Pattern...). */
-async function fromMore(page, label) {
-  await page.click(".fl-foot .menu-btn");
-  await page.waitForSelector(".menu:popover-open");
-  await clickButton(page, label);
-}
 
 /** Choose files: open folders in place, tick, the selection the engine gets, keyboard, paging, search. */
 async function chooseFiles(browser, session) {
@@ -1227,23 +1149,13 @@ async function dumpFailure() {
   }
 }
 
-function listFiles(dir) {
-  const out = [];
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) out.push(...listFiles(p));
-    else out.push(p);
-  }
-  return out;
-}
-
 try {
   await run();
 } catch (e) {
   console.error("ERROR", e.message);
   failures += 1;
 } finally {
-  for (const s of servers) s.kill();
+  stopServers();
 }
 console.log(failures ? `\n${failures} check(s) FAILED` : "\nall checks passed");
 process.exit(failures ? 1 : 0);

@@ -35,10 +35,16 @@ export const getFolder = (key) => tx("readonly", (s) => s.get(key)).catch(() => 
 export const setFolder = (key, handle) => tx("readwrite", (s) => s.put(handle, key));
 export const removeFolder = (key) => tx("readwrite", (s) => s.delete(key)).catch(() => {});
 
-/** "granted", "prompt" or "denied" for writing into `handle`. */
+/** How long Chrome gets to say whether a folder may be written. */
+const PERMISSION_WAIT_MS = 3000;
+
+/**
+ * "granted", "prompt" or "denied" for writing into `handle`, or "no_answer": Chrome has been seen
+ * never to answer for a saved folder, and then only picking the folder again helps.
+ */
 export async function folderPermission(handle) {
   try {
-    return await handle.queryPermission({ mode: "readwrite" });
+    return await Promise.race([handle.queryPermission({ mode: "readwrite" }), new Promise((r) => setTimeout(() => r("no_answer"), PERMISSION_WAIT_MS))]);
   } catch {
     return "denied";
   }

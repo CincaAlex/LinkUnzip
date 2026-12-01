@@ -16,6 +16,10 @@ import { t } from "./i18n.js";
 export const CHANGELOG_URL = "https://linkunzip.app/changelog";
 
 export const WHATS_NEW = {
+  "1.4.2": {
+    lines: [() => [t("Works with"), t("the archives LinkUnzip opens, and the ones coming next")]],
+    dots: ["works"],
+  },
   "1.4.1": {
     // A feature's name and what it does, as functions so they come out in the language the
     // popup is set to when it draws the card.

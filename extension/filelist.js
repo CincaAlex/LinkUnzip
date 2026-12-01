@@ -108,7 +108,9 @@ export function fileList({ job, draft, features, api, onChange, save = () => {},
   const marks = (draft.marks ??= {});
   const open = new Set(draft.open || []);
   const kinds = KINDS.filter((k) => (report.extensions || []).some((e) => k.exts.includes(e.ext)));
-  const st = { kind: kinds.some((k) => k.key === draft.kind) ? draft.kind : "", results: null, focus: null };
+  // `chosen`: the user clicked or used a key in the list since it was drawn; until then the row
+  // Tab would land on is no choice of theirs (where).
+  const st = { kind: kinds.some((k) => k.key === draft.kind) ? draft.kind : "", results: null, focus: null, chosen: false };
   // Each folder's entries as far as loaded: dir -> { items, total }. The root's first page comes
   // with the report.
   const loaded = new Map();
@@ -328,6 +330,7 @@ export function fileList({ job, draft, features, api, onChange, save = () => {},
     nav.hidden = true;
     tree.replaceChildren();
     st.focus = null;
+    st.chosen = false;
     await fill(null, "", 1);
   }
 
@@ -335,6 +338,7 @@ export function fileList({ job, draft, features, api, onChange, save = () => {},
     const { items, total } = st.results;
     tree.classList.add("flat");
     st.focus = null;
+    st.chosen = false;
     tree.replaceChildren(...items.map((item) => node(item, 1)));
     if (!items.length) tree.append(h("p", { class: "fl-empty" }, t("No file names match.")));
     refreshTicks();
@@ -439,6 +443,7 @@ export function fileList({ job, draft, features, api, onChange, save = () => {},
   tree.addEventListener("click", (e) => {
     const li = e.target.closest("[role=treeitem]");
     if (!li || e.target.closest("button")) return;
+    st.chosen = true;
     setFocus(li, false);
     li.focus({ preventScroll: true });
     // A folder's row opens it; its tick box, and anywhere on a file's row, ticks.
@@ -449,6 +454,7 @@ export function fileList({ job, draft, features, api, onChange, save = () => {},
   tree.addEventListener("keydown", (e) => {
     const li = e.target;
     if (li.getAttribute?.("role") !== "treeitem") return;
+    st.chosen = true;
     const item = itemOf.get(li);
     const rows = visibleRows();
     const i = rows.indexOf(li);
@@ -623,7 +629,7 @@ export function fileList({ job, draft, features, api, onChange, save = () => {},
     selectAll,
     /** Where the list is: the folder of the focused row, and the search (for Sample and the image grid). */
     where: () => {
-      const item = !st.results && st.focus ? itemOf.get(st.focus) : null;
+      const item = !st.results && st.chosen && st.focus ? itemOf.get(st.focus) : null;
       return { dir: !item ? "" : item.dir ? item.path : parentOf(item.path), query: st.results?.query || "" };
     },
     /** Ticks set from elsewhere (a random sample, a shared link): replace them all. */

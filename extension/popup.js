@@ -9,6 +9,7 @@ import { h } from "./dom.js";
 import { fileList } from "./filelist.js";
 import { askFolderPermission, folderPermission, getFolder, pickFolder as showFolderPicker, recentFolders, rememberFolder, setFolder } from "./folder.js";
 import { clock, fileNameFromUrl, files, folderNameFor, hostOf, humanBytes, humanDuration, joinPath, safeName, sitePattern } from "./fmt.js";
+import { ARCHIVES_SHORT, archiveChip, archiveGroups } from "./formats.js";
 import { LANGUAGES, browserLanguage as navigatorLanguage, list, loadLanguage, num, t, tn, translatePage } from "./i18n.js";
 import { accessRefused, describeError } from "./popup-errors.js";
 import { menu } from "./menu.js";
@@ -34,11 +35,16 @@ let updater = null; // redraws the live numbers of the current view without rebu
 
 const send = (cmd, data = {}) => chrome.runtime.sendMessage({ cmd, ...data });
 
+// Saved folders Chrome gives no answer about (folderPermission): until one is picked again it
+// counts as no folder at all, so the views ask for a pick instead of a permission.
+const silentFolders = new Set();
+
 function draftFor(job) {
   const d = (drafts[job.id] = { include: "", force: false, ...drafts[job.id] });
   // The folder lives in the job (the background keeps it when Settings or a pick change it).
-  d.output = job.output || "";
-  d.target = job.target || null;
+  const silent = silentFolders.has(job.target?.key);
+  d.output = silent ? "" : job.output || "";
+  d.target = silent ? null : job.target || null;
   // Settings > Extract with the Windows helper: it saves into the Windows Downloads folder (which
   // may not be the one Chrome uses), so the popup shows its whole path.
   if (engineFor(job, settings, st.helperInfo).via === "helper") {
@@ -279,6 +285,7 @@ async function chooseBaseFolder(problem) {
   const handle = await chooseFolder(problem);
   if (!handle) return null;
   await setFolder("base", handle);
+  silentFolders.delete("base");
   await send("folderChanged");
   return handle;
 }
@@ -328,7 +335,9 @@ async function readyFolder(job, d, problem) {
     return null;
   }
   const handle = await getFolder(d.target.key);
-  if (!handle) {
+  const silent = handle && (await folderPermission(handle)) === "no_answer";
+  if (silent) silentFolders.add(d.target.key);
+  if (!handle || silent) {
     d.target = null;
     showProblem(problem, t("That folder is no longer known to LinkUnzip. Choose it again."));
     return null;
@@ -345,7 +354,11 @@ async function folderReady(d) {
   if (noPicker(d.target)) return true;
   if (!d.target) return false;
   const handle = await getFolder(d.target.key);
-  return Boolean(handle) && (await folderPermission(handle)) === "granted";
+  const state = handle ? await folderPermission(handle) : null;
+  // Chrome won't say anything about this folder, so it won't ask either: only picking it again
+  // helps (silentFolders).
+  if (state === "no_answer") silentFolders.add(d.target.key);
+  return state === "granted";
 }
 
 /**
@@ -517,8 +530,9 @@ function render() {
   renderChip();
   const job = currentJob();
   // The rating line is decided just after the job is done, and an earlier unfinished run just
-  // after the index is read: either redraws the view.
-  const sig = job ? `${job.id}:${job.phase}${job.askRate ? ":rate" : ""}${job.earlier > 0 ? ":earlier" : ""}${job.caught ? ":caught" : ""}` : "pick";
+  // after the index is read: either redraws the view. So does knowing whether every site is
+  // allowed, which comes just after a network error.
+  const sig = job ? `${job.id}:${job.phase}${job.askRate ? ":rate" : ""}${job.earlier > 0 ? ":earlier" : ""}${job.caught ? ":caught" : ""}${job.allSites != null ? `:${job.allSites}` : ""}` : "pick";
   if (sig === drawn) {
     if (updater && job) updater(job);
     return;
@@ -712,6 +726,13 @@ function pickView() {
       ),
       h("div", { class: "url-row" }, input, h("button", { class: "btn small", type: "button", "data-new": newDot("paste"), onclick: paste }, t("Paste")), inspect),
       problem,
+      // Which archives it opens: a few at a glance, all of them when opened.
+      h(
+        "details",
+        { class: "works-with" },
+        h("summary", {}, h("span", { class: "muted" }, t("Works with")), ...ARCHIVES_SHORT.map(archiveChip), h("span", { class: "works-all", "data-new": newDot("works") }, t("All"))),
+        h("div", { class: "fmt-groups" }, ...archiveGroups("fmt-group")),
+      ),
     ),
     hostBanner(),
     list,
@@ -1727,6 +1748,9 @@ await loadLanguage(settings.language);
 translatePage();
 const query = new URLSearchParams(location.search);
 const toggleSettings = setupSettings();
+// Drawn first: what follows waits on the folder's permission and on the background, and the
+// window would stay blank until they answer.
+render();
 // The toolbar popup sent an extraction here: start it right away when Chrome has nothing to
 // ask, otherwise the ready view asks for the one click (see readyView).
 if (windowMode && query.has("start") && handedOver) {
@@ -1735,14 +1759,16 @@ if (windowMode && query.has("start") && handedOver) {
   if (job?.phase === "ready" || job?.phase === "error" || job?.phase === "cancelled") {
     if (await folderReady(d)) {
       await chrome.storage.session.remove("pendingExtract");
-      await send("extract", { ...handedOver, target: d.target, output: d.output });
+      // The job's progress redraws the view.
+      send("extract", { ...handedOver, target: d.target, output: d.output });
     } else {
       // The view's own button (Start Extraction, Resume, Extract here) does the asking.
       pending = handedOver;
+      drawn = "";
+      render();
     }
   }
 }
-render();
 syncNews();
 if (query.has("settings")) toggleSettings(true);
 if (windowMode && query.has("change")) {

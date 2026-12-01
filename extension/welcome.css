@@ -471,6 +471,50 @@ h3 {
   color: var(--err);
 }
 
+/* What it opens: one card per group of archives, the ones still to come dashed. */
+.opens {
+  border-top: 1px solid var(--border);
+  padding: 56px 0 64px;
+}
+.opens-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px;
+}
+.opens-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--edge);
+  padding: 18px 20px;
+}
+.opens-card.soon {
+  border-style: dashed;
+  background: transparent;
+  box-shadow: none;
+}
+.fmt-title {
+  font: 600 16px/1.35 var(--display);
+  letter-spacing: -0.01em;
+  margin-bottom: 10px;
+}
+.fmt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.fmt-chip {
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 1px 8px;
+  font: 400 13px/1.6 var(--mono);
+  color: var(--text);
+}
+.soon .fmt-chip {
+  border-style: dashed;
+  color: var(--muted);
+}
+
 .ways {
   border-top: 1px solid var(--border);
   padding: 56px 0 72px;
@@ -703,6 +747,9 @@ html.m-enter:not(.m-enter-done):not(.m-ready) h1 .line {
   .ways-grid {
     grid-template-columns: minmax(0, 1fr);
     gap: 32px;
+  }
+  .opens-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
   .way p {
     min-height: 0;

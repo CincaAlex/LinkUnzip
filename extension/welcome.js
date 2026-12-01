@@ -3,6 +3,7 @@
 // where extracted files go (Downloads unless they pick a folder). Both can be changed later in the popup.
 
 import { getFolder, pickFolder, setFolder } from "./folder.js";
+import { archiveGroups } from "./formats.js";
 import { loadLanguage, t, translatePage } from "./i18n.js";
 import { ALL_SITES, applyTheme, loadSettings } from "./settings.js";
 
@@ -15,6 +16,7 @@ translatePage();
 const menu = t("Extract with LinkUnzip");
 $("try-text").textContent = t("Right-click any link to a .zip file and choose {menu}. Or click the LinkUnzip icon in the toolbar and paste a link.", { menu });
 $("way-menu").textContent = t("On any page, then choose {menu}.", { menu });
+$("opens").append(...archiveGroups("opens-card"));
 $("helper-text").textContent = t("LinkUnzip doesn't need it. Once it is installed, {setting} lets it save straight into Downloads, which is faster for zips with thousands of files, and Open folder opens Explorer there. It also brings the linkunzip command line.", { setting: `${t("Settings")} > ${t("Extract with the Windows helper")}` });
 
 // The hero rises in once, now that its words are in the right language. Past the 700ms mark it
