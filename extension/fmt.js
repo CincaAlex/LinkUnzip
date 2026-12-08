@@ -108,11 +108,14 @@ export function hostOf(url) {
   }
 }
 
-/** The permission pattern for a link's site: `https://example.com/*` (null for non-web links). */
+/**
+ * The permission pattern for a link's site: `https://example.com/*` (null for non-web links).
+ * Without the port: a pattern has none, and Safari refuses one that does.
+ */
 export function sitePattern(url) {
   try {
     const u = new URL(url);
-    return /^https?:$/.test(u.protocol) ? `${u.origin}/*` : null;
+    return /^https?:$/.test(u.protocol) ? `${u.protocol}//${u.hostname}/*` : null;
   } catch {
     return null;
   }

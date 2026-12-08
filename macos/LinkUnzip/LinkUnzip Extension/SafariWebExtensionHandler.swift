@@ -92,7 +92,10 @@ class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             if let error = answer["error"] as? String {
                 os_log(.error, log: log, "%{public}@", error)
             }
-            Host.keepAwake(answer["busy"] as? Bool ?? false)
+            // A file request (src/appfs.rs) says nothing about the helper's jobs.
+            if let busy = answer["busy"] as? Bool {
+                Host.keepAwake(busy)
+            }
             let response = NSExtensionItem()
             response.userInfo = [SFExtensionMessageKey: answer]
             context.completeRequest(returningItems: [response], completionHandler: nil)

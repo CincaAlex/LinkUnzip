@@ -3,6 +3,7 @@
 //! The binary (`src/main.rs`) is a thin CLI over this library; the integration tests call the
 //! library directly.
 
+pub mod appfs;
 pub mod browse;
 pub mod disk;
 pub mod error;

@@ -6,6 +6,8 @@
 //! A request is `{"send": <helper message>}` or `{"poll": true}`; the answer is
 //! `{"events": [<helper replies>], "busy": <a job is running>, "last": <number of the last event>}`.
 //!
+//! `{"fs": <file request>}` is answered by [`crate::appfs`] instead.
+//!
 //! Safari now and then drops a message or its answer. So a request may carry `"ack": <last>`:
 //! events stay queued until they are acknowledged and come again in the next answer (without
 //! `ack` an answer hands its events over for good). And a `send` may carry a `"key"`: a message
@@ -146,6 +148,10 @@ pub fn request(request: &str) -> Value {
         Ok(v) => v,
         Err(e) => return json!({"error": format!("could not understand the request: {e}")}),
     };
+    // A file of the extension's own engine: nothing to do with the helper's jobs.
+    if let Some(file) = request.get("fs") {
+        return crate::appfs::handle(file);
+    }
     let bridge = bridge();
     let sent = request.get("send");
     let ack = request.get("ack").and_then(Value::as_u64);

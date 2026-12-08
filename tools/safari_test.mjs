@@ -27,6 +27,50 @@ function appReceives(m) {
   }
 }
 
+// The app's files (src/appfs.rs): pieces go into "<name>.part", the last one gives the name.
+const disk = new Map();
+function appFile(fs) {
+  const name = [fs.root, ...(fs.path || [])].join("/");
+  const bytes = (text) => Uint8Array.from(Buffer.from(text, "base64"));
+  switch (fs.op) {
+    case "write": {
+      const old = fs.offset === 0 ? new Uint8Array(0) : disk.get(`${name}.part`);
+      const data = bytes(fs.data);
+      const next = new Uint8Array(fs.offset + data.length);
+      next.set(old.subarray(0, fs.offset));
+      next.set(data, fs.offset);
+      disk.set(`${name}.part`, next);
+      if (fs.last) {
+        disk.set(name, next);
+        disk.delete(`${name}.part`);
+      }
+      return { ok: true };
+    }
+    case "abort":
+      disk.delete(`${name}.part`);
+      return { ok: true };
+    case "stat":
+      return { ok: true, size: disk.get(name)?.length ?? null };
+    case "read": {
+      const piece = disk.get(name).subarray(fs.offset, fs.offset + fs.len);
+      return { ok: true, data: Buffer.from(piece).toString("base64"), eof: piece.length < fs.len };
+    }
+    case "list": {
+      const tops = new Map();
+      for (const key of disk.keys()) {
+        const rest = key.slice(fs.root.length + 1).split("/");
+        if (key.startsWith(`${fs.root}/`)) tops.set(rest[0], rest.length > 1);
+      }
+      return { ok: true, entries: [...tops].map(([n, dir]) => ({ name: n, dir })) };
+    }
+    case "mkdir":
+      return fs.path.includes("full") ? { ok: false, code: "disk_full", detail: "No space left on device" } : { ok: true };
+    case "where":
+      return { ok: true, path: `/Users/me/Downloads/${fs.root}` };
+  }
+  return { ok: false, code: "bad_request", detail: "unknown op" };
+}
+
 globalThis.chrome = {
   runtime: {
     getURL: (p) => `safari-web-extension://test/${p}`,
@@ -34,6 +78,11 @@ globalThis.chrome = {
       app.calls.push(body);
       if (app.broken) throw new Error("the app is gone");
       assert.equal(to, "application.id");
+      if (body.fs) {
+        const answer = appFile(body.fs);
+        if (app.loseAnswers-- > 0) throw new Error("Safari lost the answer");
+        return answer;
+      }
       if (body.send && !app.keys.has(body.key)) {
         app.keys.add(body.key);
         appReceives(body.send);
@@ -45,7 +94,38 @@ globalThis.chrome = {
   },
 };
 
-const { inlineEnginePort, nativePort } = await import("../extension/safari.js");
+const { appSink, inlineEnginePort, nativePort } = await import("../extension/safari.js");
+
+// --- appSink: a file goes to the app in pieces, gets its name at the end, and reads back.
+{
+  const sink = appSink("zip", "Downloads > zip");
+  const big = new Uint8Array(700_000).map((_, i) => (i * 31) & 255);
+  const file = await sink.create(["top", "big.bin"]);
+  await file.write(big.subarray(0, 300_000));
+  assert.equal(await sink.stat(["top", "big.bin"]), null, "no name before it is complete");
+  app.loseAnswers = 2; // Safari drops two answers: the pieces are simply sent again
+  await file.write(big.subarray(300_000));
+  await file.close();
+  assert.equal(await sink.stat(["top", "big.bin"]), big.length);
+  assert.ok(!disk.has("zip/top/big.bin.part"));
+  const back = [];
+  for await (const chunk of sink.read(["top", "big.bin"])) back.push(Buffer.from(chunk));
+  assert.ok(Buffer.concat(back).equals(Buffer.from(big)), "read back in pieces, byte for byte");
+
+  const empty = await sink.create(["top", "empty.txt"]);
+  await empty.close();
+  assert.equal(await sink.stat(["top", "empty.txt"]), 0);
+
+  const dropped = await sink.create(["top", "dropped.bin"]);
+  await dropped.write(big);
+  await dropped.abort();
+  assert.ok(!disk.has("zip/top/dropped.bin.part") && !disk.has("zip/top/dropped.bin"));
+
+  assert.equal(await sink.holdsOnly("TOP"), true);
+  assert.equal(await sink.holdsOnly("other"), false);
+  await assert.rejects(sink.mkdir(["full"]), (e) => e.code === "disk_full");
+  app.loseAnswers = 0;
+}
 
 // --- nativePort: replies arrive in order, polling runs while the app is busy and then stops.
 {

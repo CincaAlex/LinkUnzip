@@ -4,7 +4,7 @@
 // Names, paths and messages come from archives and servers we do not control, so everything is
 // put on the page with textContent (via h()), never innerHTML.
 
-import "./platform.js";
+import { SAFARI } from "./platform.js";
 import { browserPage, isEdge } from "./config.js";
 import { h } from "./dom.js";
 import { fileList } from "./filelist.js";
@@ -496,7 +496,8 @@ function folderField(label, d, job, { compact = false, onChange = () => {} } = {
     "div",
     { class: "field" },
     h("span", { class: compact ? "sr-only" : "label", id: labelId }, label),
-    h("div", { class: "path-row folder-row" }, change, text),
+    // Safari has no folder picker: what the browser extracts goes into Downloads.
+    h("div", { class: "path-row folder-row" }, SAFARI ? null : change, text),
     h("div", { class: "folder-more" }, back),
     recent,
     by,

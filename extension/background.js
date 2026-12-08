@@ -26,7 +26,7 @@ import { dropPreview, handlePreviewFetch, previewStats, registerPreview } from "
 import { currentLanguage, loadLanguage, t, tn } from "./i18n.js";
 import { engineFor } from "./route.js";
 import { rememberZip } from "./recent.js";
-import { inlineEnginePort, nativePort } from "./safari.js";
+import { inlineEnginePort, nativePort, revealAppFolder } from "./safari.js";
 import { decodeSelection } from "./selection.js";
 import { loadSettings, migrate } from "./settings.js";
 import { indexCache, savedCount } from "./store.js";
@@ -679,6 +679,8 @@ chrome.notifications.onClicked.addListener(async (notificationId) => {
  * file is gone, Downloads itself.
  */
 async function openDownloadsFolder(job) {
+  // Safari: the files were written by the Mac app, which asks Finder.
+  if (SAFARI) return revealAppFolder(job?.target?.sub).catch(() => {});
   const id = job?.keeper?.id;
   const [item] = id != null ? await chrome.downloads.search({ id }).catch(() => []) : [];
   if (item && item.exists !== false && item.state === "complete") {
