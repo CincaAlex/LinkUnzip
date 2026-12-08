@@ -521,5 +521,16 @@
   "{size} written to {folder}": "{folder} に {size} 書き込みました",
   "{s} s": "{s} 秒",
   "{types} files until you click Keep on each one ({count} here)": "{types} ファイルを、1 つずつ「保存」をクリックするまで (ここでは {count} 件) ",
-  "{zip}: {files}. Tick what you want, then Extract.": "{zip}: {files}。必要なものにチェックして展開してください。"
+  "{zip}: {files}. Tick what you want, then Extract.": "{zip}: {files}。必要なものにチェックして展開してください。",
+  "Extracted by the LinkUnzip app.": "LinkUnzip アプリが展開します。",
+  "Extract with the LinkUnzip app": "LinkUnzip アプリで展開",
+  "The LinkUnzip app": "LinkUnzip アプリ",
+  "The LinkUnzip app on this Mac saves straight into Downloads, a folder per zip, which is fast even for zips with thousands of files, and Open folder opens Finder there.": "この Mac の LinkUnzip アプリは「ダウンロード」に直接保存します。zip ごとに 1 フォルダで、数千ファイルの zip でも高速です。「フォルダを開く」で Finder が開きます。",
+  "The LinkUnzip app saves straight into {folder}, a folder per zip, fast even with thousands of files, and Open folder opens it in Finder. Password zips, zips inside zips and links that need your login don't work in Safari yet.": "LinkUnzip アプリは {folder} に直接保存します。zip ごとに 1 フォルダで、数千ファイルでも高速です。「フォルダを開く」で Finder に表示されます。パスワード付き zip、zip 内の zip、ログインが必要なリンクは、Safari ではまだ使えません。",
+  "LinkUnzip app {version}, extracts the zips it can": "LinkUnzip アプリ {version} (対応できる zip を展開)",
+  "LinkUnzip app {version}, not used": "LinkUnzip アプリ {version} (未使用)",
+  "The LinkUnzip app can't extract this one: {reason}.": "LinkUnzip アプリではこの zip を展開できません: {reason}。",
+  "The LinkUnzip app didn't answer": "LinkUnzip アプリが応答しませんでした",
+  "The LinkUnzip app isn't answering.": "LinkUnzip アプリが応答していません。",
+  "The connection to the LinkUnzip app was lost.": "LinkUnzip アプリとの接続が切れました。"
 }

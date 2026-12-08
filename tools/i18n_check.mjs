@@ -42,6 +42,8 @@ export function collect() {
       for (const m of text.matchAll(new RegExp(String.raw`(?<![\w.])t\(\s*(${STR})`, "g"))) single.add(unquote(m[1]));
       // route.js: the reasons the popup passes to t().
       if (file.endsWith("route.js")) for (const m of text.matchAll(new RegExp(String.raw`why: (${STR})`, "g"))) single.add(unquote(m[1]));
+      // i18n.js: what Safari says in place of the sentences about the Windows helper.
+      if (file.endsWith("i18n.js")) for (const m of text.matchAll(new RegExp(String.raw`mac: (${STR})`, "g"))) single.add(unquote(m[1]));
     } else {
       for (const m of text.matchAll(/<(\w+)\b([^>]*\sdata-i18n(?=[\s>])[^>]*)>([^<]*)<\/\1>/g)) single.add(m[3].trim().replace(/\s+/g, " ").replaceAll("&gt;", ">").replaceAll("&lt;", "<").replaceAll("&amp;", "&"));
       for (const attr of ["title", "aria-label", "placeholder"]) {

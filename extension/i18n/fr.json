@@ -521,5 +521,16 @@
   "{size} written to {folder}": "{size} écrits dans {folder}",
   "{s} s": "{s} s",
   "{types} files until you click Keep on each one ({count} here)": "les fichiers {types} jusqu'à ce que vous cliquiez sur Conserver pour chacun ({count} ici)",
-  "{zip}: {files}. Tick what you want, then Extract.": "{zip} : {files}. Cochez ce que vous voulez, puis extrayez."
+  "{zip}: {files}. Tick what you want, then Extract.": "{zip} : {files}. Cochez ce que vous voulez, puis extrayez.",
+  "Extracted by the LinkUnzip app.": "Extrait par l'app LinkUnzip.",
+  "Extract with the LinkUnzip app": "Extraire avec l'app LinkUnzip",
+  "The LinkUnzip app": "L'app LinkUnzip",
+  "The LinkUnzip app on this Mac saves straight into Downloads, a folder per zip, which is fast even for zips with thousands of files, and Open folder opens Finder there.": "L'app LinkUnzip de ce Mac enregistre directement dans Téléchargements, un dossier par zip, rapidement même pour des zips de milliers de fichiers, et Ouvrir le dossier y ouvre le Finder.",
+  "The LinkUnzip app saves straight into {folder}, a folder per zip, fast even with thousands of files, and Open folder opens it in Finder. Password zips, zips inside zips and links that need your login don't work in Safari yet.": "L'app LinkUnzip enregistre directement dans {folder}, un dossier par zip, rapidement même avec des milliers de fichiers, et Ouvrir le dossier l'ouvre dans le Finder. Les zips avec mot de passe, les zips dans des zips et les liens qui demandent ta connexion ne fonctionnent pas encore dans Safari.",
+  "LinkUnzip app {version}, extracts the zips it can": "App LinkUnzip {version}, extrait les zips qu'elle peut",
+  "LinkUnzip app {version}, not used": "App LinkUnzip {version}, non utilisée",
+  "The LinkUnzip app can't extract this one: {reason}.": "L'app LinkUnzip ne peut pas extraire celui-ci : {reason}.",
+  "The LinkUnzip app didn't answer": "L'app LinkUnzip n'a pas répondu",
+  "The LinkUnzip app isn't answering.": "L'app LinkUnzip ne répond pas.",
+  "The connection to the LinkUnzip app was lost.": "La connexion avec l'app LinkUnzip a été perdue."
 }
