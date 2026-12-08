@@ -51,6 +51,9 @@ Checked by hand in Safari 27 on Apple silicon:
 - Settings > Save extracted files to > A folder I choose: another folder than Downloads,
   picked in the Mac's own panel. The extension keeps a security-scoped bookmark to it (`Folder`
   in `SafariWebExtensionHandler.swift`). Not tried across a restart of Safari.
+- Preview (the eye in the file list). Video, audio and PDFs are read whole into memory there
+  (`extension/viewer.js`): Safari's background page can't stream them the way Chrome's worker
+  does. Each preview opens in a fresh tab.
 
 The app is universal (Apple silicon and Intel) when `macos/build.sh` finds rustup with both
 Apple targets. The Intel half is built and linked, but has never been run.
@@ -59,4 +62,3 @@ Apple targets. The Intel half is built and linked, but has never been run.
 
 - Links that need your login go the same way as password zips, but were never tried.
 - Very long extractions by the browser engine: Safari may unload the background page.
-- Preview (the eye in the file list): it relies on a service worker.

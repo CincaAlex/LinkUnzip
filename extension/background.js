@@ -26,7 +26,7 @@ import { dropPreview, handlePreviewFetch, previewStats, registerPreview } from "
 import { currentLanguage, loadLanguage, t, tn } from "./i18n.js";
 import { engineFor } from "./route.js";
 import { rememberZip } from "./recent.js";
-import { appFolder, appNotify, inlineEnginePort, nativePort, revealAppFolder } from "./safari.js";
+import { appFolder, appNotify, inlineEnginePort, nativePort, report, revealAppFolder } from "./safari.js";
 import { decodeSelection } from "./selection.js";
 import { loadSettings, migrate } from "./settings.js";
 import { indexCache, savedCount } from "./store.js";
@@ -1072,6 +1072,18 @@ async function openUiFor(url, pageUrl) {
 /** The preview tab with `query`: the one already open if there is one (our own pages are listed without the "tabs" permission). */
 async function openViewer(query) {
   const url = chrome.runtime.getURL(`viewer.html?${query}`);
+  if (SAFARI) {
+    // Safari doesn't turn an open preview tab to another file: the old tab goes, a new one comes.
+    const viewerPage = chrome.runtime.getURL("viewer.html");
+    try {
+      const old = (await chrome.tabs.query({})).filter((tab) => tab.url?.startsWith(viewerPage));
+      await chrome.tabs.create({ url, active: true });
+      if (old.length) await chrome.tabs.remove(old.map((tab) => tab.id));
+    } catch (e) {
+      report(e);
+    }
+    return;
+  }
   const tabs = await chrome.runtime.getContexts({ contextTypes: ["TAB"] }).catch(() => []);
   const viewer = tabs.find((c) => c.documentUrl?.startsWith(chrome.runtime.getURL("viewer.html")) && c.tabId >= 0);
   if (viewer) {

@@ -19,12 +19,15 @@ import { checkPassword, decryptorFor, entryBody, entryChunks, seekToData } from 
 import { ByteReader, Source } from "./engine/source.js";
 import { extensionOf, fileName, humanBytes, parentOf, safeName } from "./fmt.js";
 import { loadLanguage, t, tn, translatePage } from "./i18n.js";
+import { SAFARI } from "./platform.js";
 import { loadSettings } from "./settings.js";
 
 const TEXT_FIRST = 256 * 1024; // shown at first; Load more adds TEXT_MORE
 const TEXT_MORE = 1024 * 1024;
 const CSV_ROWS = 1000;
-const LIMITS = { image: 50 << 20 };
+// Above this a preview held in memory asks first. Video, audio and PDFs are only held in memory
+// in Safari, which can't stream them from the zip (see render).
+const LIMITS = { image: 50 << 20, pdf: 200 << 20, audio: 200 << 20, video: 200 << 20 };
 const STREAMED = new Set(["pdf", "audio", "video"]);
 const JSON_COLUMNS = 50; // JSON Lines: columns from the keys of the first JSON_KEY_ROWS rows
 const JSON_KEY_ROWS = 100;
@@ -524,7 +527,7 @@ async function showBlob(info, ctl, stats, kind) {
   const timer = setInterval(() => setStats(t("Loading: {done} of ~{size}", { done: humanBytes(stats.downloaded), size: humanBytes(info.entry.csize) })), 300);
   let blob;
   try {
-    blob = await readAll(info, ctl, stats, MIME[extensionOf(path)] || "application/octet-stream");
+    blob = await readAll(info, ctl, stats, MIME[extOf(path)] || "application/octet-stream");
   } finally {
     clearInterval(timer);
   }
@@ -539,6 +542,11 @@ async function showBlob(info, ctl, stats, kind) {
   if (current?.ctl !== ctl) return true;
   const url = URL.createObjectURL(blob);
   current.url = url;
+  if (STREAMED.has(kind)) {
+    view.replaceChildren(player(kind, url, current));
+    setStats(`${t("Whole file, CRC-32 checked")} · ${downloadedLine(stats, info)}`);
+    return true;
+  }
   const img = h("img", { class: "image", src: url, alt: safeName(fileName(path)) });
   if (size) {
     img.style.maxWidth = `min(100%, ${size.w}px)`;
@@ -547,6 +555,20 @@ async function showBlob(info, ctl, stats, kind) {
   view.replaceChildren(img);
   setStats(`${t("Whole file, CRC-32 checked")} · ${downloadedLine(stats, info)}`);
   return true;
+}
+
+/** The PDF frame, or the video or audio player, for the file at `url`; `mine` is its view. */
+function player(kind, url, mine) {
+  if (kind === "pdf") {
+    view.className = "";
+    return h("iframe", { class: "pdf", src: url, title: safeName(fileName(path)) });
+  }
+  const el = h(kind, { src: url, controls: true, preload: "metadata" });
+  el.addEventListener("error", () => {
+    if (current !== mine) return;
+    card(t("Can't play this file here"), h("p", { class: "muted" }, t("{browser} can't play this format, or the data didn't come through right (it is checked as it plays). Extract it to open it in another player.")));
+  });
+  return el;
 }
 
 /**
@@ -561,19 +583,7 @@ async function showStreamed(info, kind) {
   // Moved on meanwhile: this address is nobody's.
   if (current !== mine) return send("previewDone", { token: r.token });
   mine.token = r.token;
-  const name = safeName(fileName(path));
-  let el;
-  if (kind === "pdf") {
-    view.className = "";
-    el = h("iframe", { class: "pdf", src: r.url, title: name });
-  } else {
-    el = h(kind, { src: r.url, controls: true, preload: "metadata" });
-    el.addEventListener("error", () => {
-      if (current !== mine) return;
-      card(t("Can't play this file here"), h("p", { class: "muted" }, t("{browser} can't play this format, or the data didn't come through right (it is checked as it plays). Extract it to open it in another player.")));
-    });
-  }
-  view.replaceChildren(el);
+  view.replaceChildren(player(kind, r.url, mine));
   const seekable = info.entry.method === 0 && !info.encrypted;
   const how = seekable ? t("Streamed from the zip, seeking downloads only the part it needs") : t("Streamed from the zip, compressed in it, so it plays from its start");
   const update = async () => {
@@ -685,7 +695,9 @@ async function render(r, ctl, stats) {
   const kind = kindOf(path);
   // The password is checked on this file's own header first (a streamed one fails quietly).
   if (r.encrypted) await checkPassword(Source.from(r.source, ctl.signal), r.entry, r.password);
-  if (STREAMED.has(kind)) return showStreamed(r, kind);
+  // Safari's background is a page, not a worker that can answer the player's requests: there
+  // the file is read whole, like an image.
+  if (STREAMED.has(kind)) return SAFARI ? showBlob(r, ctl, stats, kind) : showStreamed(r, kind);
   if (kind === "image") return showBlob(r, ctl, stats, kind);
   if (kind === "csv") return showText(r, ctl, stats, { csv: true });
   if (kind === "npy") return showNpy(r, ctl, stats);
