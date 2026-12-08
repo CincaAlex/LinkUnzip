@@ -26,7 +26,7 @@ import { dropPreview, handlePreviewFetch, previewStats, registerPreview } from "
 import { currentLanguage, loadLanguage, t, tn } from "./i18n.js";
 import { engineFor } from "./route.js";
 import { rememberZip } from "./recent.js";
-import { appNotify, inlineEnginePort, nativePort, revealAppFolder } from "./safari.js";
+import { appFolder, appNotify, inlineEnginePort, nativePort, revealAppFolder } from "./safari.js";
 import { decodeSelection } from "./selection.js";
 import { loadSettings, migrate } from "./settings.js";
 import { indexCache, savedCount } from "./store.js";
@@ -882,6 +882,8 @@ async function defaultTarget(name) {
   const { saveTo } = await getSettings();
   const base = saveTo === "folder" ? await getFolder("base") : null;
   if (base) return { target: { key: "base", sub }, output: folderLabel(base.name, sub) };
+  // Safari: the Mac app writes these too, into its folder (Downloads, or the one chosen in Settings).
+  if (SAFARI && hostInfo?.downloads_dir) return { target: { key: "downloads", sub }, output: joinPath(hostInfo.downloads_dir, sub) };
   return { target: { key: "downloads", sub }, output: folderLabel(t("Downloads"), sub) };
 }
 
@@ -1188,6 +1190,21 @@ const commands = {
   async showDownloads() {
     chrome.downloads.showDefaultFolder();
     return { ok: true };
+  },
+  // Safari, Settings > Extract into: choose the folder ("pick"), back to Downloads ("reset"), or
+  // only ask ("get"). What the helper's hello said about its folder follows the answer.
+  async appFolder({ action }) {
+    await ready;
+    const answer = await appFolder(action);
+    if (answer.ok && hostInfo && hostInfo.downloads_dir !== answer.path) {
+      hostInfo = { ...hostInfo, downloads_dir: answer.path };
+      // Zips that are open but not started yet go to the new place too.
+      for (const job of jobs.values()) {
+        if (!running(job) && job.phase !== "done" && job.via !== "helper" && job.target?.key === "downloads") job.output = joinPath(answer.path, job.target.sub || "");
+      }
+      persist();
+    }
+    return answer;
   },
   // "Open folder" for a job saved into Downloads: Downloads/<zip name>.
   async openFolder({ id }) {

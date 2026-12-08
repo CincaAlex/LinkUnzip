@@ -75,8 +75,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         let forTheClick = Date().timeIntervalSince(launched) < 5
         if let path = response.notification.request.content.userInfo["path"] as? String {
             var isFolder: ObjCBool = false
+            let url = URL(fileURLWithPath: path, isDirectory: true)
             if FileManager.default.fileExists(atPath: path, isDirectory: &isFolder), isFolder.boolValue {
-                NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
+                // Outside Downloads this app may not open the folder itself: Finder shows it.
+                if !NSWorkspace.shared.open(url) {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
+            } else if path.hasPrefix("/") {
+                // A folder this app can't even look at (one the person chose for the extension).
+                NSWorkspace.shared.activateFileViewerSelecting([url])
             }
         }
         completionHandler()

@@ -78,6 +78,11 @@ globalThis.chrome = {
       app.calls.push(body);
       if (app.broken) throw new Error("the app is gone");
       assert.equal(to, "application.id");
+      if (body.folder) {
+        if (body.folder === "pick") app.folder = "/Volumes/Big/unzipped";
+        if (body.folder === "reset") app.folder = null;
+        return { ok: true, path: app.folder || "/Users/me/Downloads", custom: Boolean(app.folder), cancelled: false };
+      }
       if (body.notify) {
         app.notes.push(body.notify);
         return { ok: true };
@@ -98,7 +103,18 @@ globalThis.chrome = {
   },
 };
 
-const { appNotify, appSink, inlineEnginePort, nativePort } = await import("../extension/safari.js");
+const { appFolder, appNotify, appSink, inlineEnginePort, nativePort } = await import("../extension/safari.js");
+
+// --- appFolder: Downloads until the person picks a folder, and again after "reset".
+{
+  assert.deepEqual(await appFolder(), { ok: true, path: "/Users/me/Downloads", custom: false, cancelled: false });
+  assert.equal((await appFolder("pick")).path, "/Volumes/Big/unzipped");
+  assert.equal((await appFolder("get")).custom, true);
+  assert.equal((await appFolder("reset")).path, "/Users/me/Downloads");
+  app.broken = true;
+  assert.deepEqual(await appFolder("pick"), { ok: false });
+  app.broken = false;
+}
 
 // --- appNotify: the app gets the text and the folder a click opens (a path, or one in Downloads).
 {

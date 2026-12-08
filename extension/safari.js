@@ -56,8 +56,13 @@ export function inlineEnginePort() {
   let open = true;
   const engine = createEngine({
     post: (m) => queueMicrotask(() => open && onMessage.emit(m)),
-    // Whatever the target says, the files go into Downloads: that is where the app may write.
-    openSink: async (target) => appSink(target?.sub || "", folderLabel(t("Downloads"), target?.sub || "")),
+    // Whatever the target says, the files go where the app may write: Downloads, or the folder
+    // chosen in Settings. The label is that folder's path, as for the zips the app extracts.
+    openSink: async (target) => {
+      const root = target?.sub || "";
+      const place = await appFile({ op: "where", root }).catch(() => null);
+      return appSink(root, place?.path || folderLabel(t("Downloads"), root));
+    },
     indexCache,
   });
   return {
@@ -195,6 +200,21 @@ export async function appNotify({ id, title, message, path = null, root = null }
     await chrome.runtime.sendNativeMessage(APP, { notify: { id, title, message, path } });
   } catch (e) {
     report(e);
+  }
+}
+
+/**
+ * The folder the app extracts into in place of Downloads (Settings > Extract into). "pick" lets
+ * the person choose one in the Mac's own panel, "reset" goes back to Downloads, "get" only asks.
+ * Answers `{ok, path, custom, cancelled}`.
+ */
+export async function appFolder(action = "get") {
+  try {
+    const answer = await chrome.runtime.sendNativeMessage(APP, { folder: action });
+    return answer?.ok ? answer : { ok: false };
+  } catch (e) {
+    report(e);
+    return { ok: false };
   }
 }
 

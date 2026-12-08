@@ -39,13 +39,24 @@ LinkUnzip on in **Safari > Settings > Extensions**.
 
 Tests: `cargo test --test ffi`, `node tools/safari_test.mjs`.
 
+## What works in Safari
+
+Checked by hand in Safari 27 on Apple silicon:
+
+- Plain zips: the library downloads and writes them (`src/host.rs` through `src/ffi.rs`).
+- Password-protected zips (ZipCrypto and AES) and zips inside zips: the browser engine extracts
+  them and the app writes the files (`src/appfs.rs`, `appSink` in `extension/safari.js`).
+- Notifications when a job ends; a click opens the folder. The app shows them, started hidden
+  by the extension with a `linkunzip-mac://notify` link (`AppDelegate.swift`).
+- Settings > Save extracted files to > A folder I choose: another folder than Downloads,
+  picked in the Mac's own panel. The extension keeps a security-scoped bookmark to it (`Folder`
+  in `SafariWebExtensionHandler.swift`). Not tried across a restart of Safari.
+
+The app is universal (Apple silicon and Intel) when `macos/build.sh` finds rustup with both
+Apple targets. The Intel half is built and linked, but has never been run.
+
 ## Not done yet
 
-- Not run inside Safari yet: everything up to Safari is tested, the extension in Safari is not.
-- Password-protected zips, zips inside zips and links that need your login: the library can't
-  (see `extension/route.js`), and in Safari the browser engine has nowhere to write.
-- Choosing a folder: everything goes to `~/Downloads/<zip name>`.
+- Links that need your login go the same way as password zips, but were never tried.
+- Very long extractions by the browser engine: Safari may unload the background page.
 - Preview (the eye in the file list): it relies on a service worker.
-- Notifications when a job ends.
-- The popup still says "Windows helper" where it means the Mac app.
-- Apple silicon only: the library is built for the Mac it is built on.

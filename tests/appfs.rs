@@ -67,4 +67,17 @@ fn a_file_is_written_in_pieces_read_back_and_kept_inside_downloads() {
     assert_eq!(fs(json!({"op": "mkdir", "root": "..", "path": ["x"]}))["code"], "bad_request");
     assert!(!home.path().join("x").exists());
     assert_eq!(fs(json!({"op": "nope"}))["ok"], false);
+
+    // A folder the person chose stands in for Downloads, until it is given up again.
+    let chosen = home.path().join("Elsewhere");
+    std::fs::create_dir(&chosen).unwrap();
+    let set = request(&json!({"folder": {"set": chosen}}).to_string());
+    assert_eq!(set["path"], chosen.to_str().unwrap(), "{set}");
+    assert_eq!(request(r#"{"folder":{}}"#)["path"], chosen.to_str().unwrap());
+    fs(json!({"op": "write", "root": "zip", "path": ["c.txt"], "offset": 0, "data": "d29ybGQ=", "last": true}));
+    assert_eq!(std::fs::read_to_string(chosen.join("zip/c.txt")).unwrap(), "world");
+    let hello = request(r#"{"send":{"type":"hello"}}"#);
+    assert_eq!(hello["events"][0]["downloads_dir"], chosen.to_str().unwrap(), "{hello}");
+    let back = request(r#"{"folder":{"set":null}}"#);
+    assert_eq!(back["path"], downloads.to_str().unwrap(), "{back}");
 }

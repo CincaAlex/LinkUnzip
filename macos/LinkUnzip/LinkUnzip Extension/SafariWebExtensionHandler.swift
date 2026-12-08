@@ -32,10 +32,16 @@ private enum Host {
         if let home = getpwuid(getuid())?.pointee.pw_dir {
             setenv("HOME", home, 1)
         }
+        Folder.restore()
     }()
 
     static func ask(_ request: [String: Any]) -> [String: Any] {
         _ = prepared
+        return send(request)
+    }
+
+    /// `ask` without the preparations (which use it themselves).
+    static func send(_ request: [String: Any]) -> [String: Any] {
         guard let data = try? JSONSerialization.data(withJSONObject: request),
               let text = String(data: data, encoding: .utf8) else {
             return ["error": "could not read the request"]
@@ -85,6 +91,82 @@ private enum Host {
     }
 }
 
+/// The folder the person chose in place of Downloads (LinkUnzip's Settings > Extract into). The
+/// sandbox lets this extension write there only through the bookmark the choice left, which is
+/// kept in this extension's own preferences and opened again each time it starts.
+private enum Folder {
+    static let key = "folderBookmark"
+    /// The chosen folder while this process may write into it.
+    static var inUse: URL?
+
+    static func restore() {
+        guard let saved = UserDefaults.standard.data(forKey: key) else { return }
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: saved, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &stale),
+              url.startAccessingSecurityScopedResource() else {
+            // Moved to another disk, deleted, or no longer ours to open: Downloads again.
+            os_log(.error, log: log, "the chosen folder could not be opened again")
+            UserDefaults.standard.removeObject(forKey: key)
+            return
+        }
+        if stale, let fresh = try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
+            UserDefaults.standard.set(fresh, forKey: key)
+        }
+        inUse = url
+        _ = Host.send(["folder": ["set": url.path]])
+    }
+
+    /// Use `url` (just picked in the panel) from now on; false when it can't be kept.
+    static func choose(_ url: URL) -> Bool {
+        guard let bookmark = try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) else {
+            os_log(.error, log: log, "the chosen folder could not be remembered")
+            return false
+        }
+        UserDefaults.standard.set(bookmark, forKey: key)
+        inUse?.stopAccessingSecurityScopedResource()
+        _ = url.startAccessingSecurityScopedResource()
+        inUse = url
+        _ = Host.ask(["folder": ["set": url.path]])
+        return true
+    }
+
+    static func reset() {
+        UserDefaults.standard.removeObject(forKey: key)
+        inUse?.stopAccessingSecurityScopedResource()
+        inUse = nil
+        _ = Host.ask(["folder": ["set": NSNull()]])
+    }
+
+    /// `{ok, path, custom}`: where the files go now, and whether the person chose it.
+    static func state(cancelled: Bool = false) -> [String: Any] {
+        var answer = Host.ask(["folder": [String: Any]()])
+        answer["custom"] = inUse != nil
+        answer["cancelled"] = cancelled
+        return answer
+    }
+
+    /// The Mac's own "choose a folder" panel; `done` hears the state afterwards.
+    static func pick(_ done: @escaping ([String: Any]) -> Void) {
+        DispatchQueue.main.async {
+            // This extension has no windows of its own: step forward for the panel.
+            NSApplication.shared.setActivationPolicy(.accessory)
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.canCreateDirectories = true
+            panel.allowsMultipleSelection = false
+            NSApp.activate(ignoringOtherApps: true)
+            panel.begin { response in
+                let url = response == .OK ? panel.url : nil
+                Host.queue.async {
+                    let kept = url.map(choose) ?? false
+                    done(state(cancelled: !kept))
+                }
+            }
+        }
+    }
+}
+
 class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
 
     func beginRequest(with context: NSExtensionContext) {
@@ -109,6 +191,28 @@ class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             let response = NSExtensionItem()
             response.userInfo = [SFExtensionMessageKey: ["events": [Any](), "busy": false]]
             context.completeRequest(returningItems: [response], completionHandler: nil)
+            return
+        }
+
+        // Settings > Extract into: "pick" opens the folder panel, "reset" goes back to Downloads,
+        // anything else only asks where the files go.
+        if let action = request["folder"] as? String {
+            let answer = { (state: [String: Any]) in
+                let response = NSExtensionItem()
+                response.userInfo = [SFExtensionMessageKey: state]
+                context.completeRequest(returningItems: [response], completionHandler: nil)
+            }
+            switch action {
+            case "pick":
+                Folder.pick(answer)
+            case "reset":
+                Host.queue.async {
+                    Folder.reset()
+                    answer(Folder.state())
+                }
+            default:
+                Host.queue.async { answer(Folder.state()) }
+            }
             return
         }
 
