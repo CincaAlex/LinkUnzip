@@ -9,6 +9,7 @@
 // same {placeholders}.
 
 import { isEdge } from "./config.js";
+import { SAFARI } from "./platform.js";
 
 export const LANGUAGES = {
   en: "English",
@@ -65,15 +66,34 @@ export const locale = () => lang.replace("_", "-");
 
 // Every sentence may name the browser it runs in: {browser} is "Edge" in Microsoft Edge (its user
 // agent says "Edg/"), else "Chrome" (Chrome, and the browsers built on it, which call themselves so).
-const BROWSER = { browser: isEdge() ? "Edge" : "Chrome" };
+const BROWSER = { browser: SAFARI ? "Safari" : isEdge() ? "Edge" : "Chrome" };
 
 const fill = (text, vars) => {
   const all = { ...BROWSER, ...vars };
   return text.replace(/\{(\w+)\}/g, (whole, name) => (name in all ? String(all[name]) : whole));
 };
 
+// In Safari the helper is the Mac app that carries the extension, and it is always there: the
+// sentences about the Windows helper are said this way instead. (tools/i18n_check.mjs reads the
+// `mac:` sentences from here.)
+const MAC_SENTENCES = [
+  { windows: "Extracted by the Windows helper.", mac: "Extracted by the LinkUnzip app." },
+  { windows: "Extract with the Windows helper", mac: "Extract with the LinkUnzip app" },
+  { windows: "The Windows helper", mac: "The LinkUnzip app" },
+  { windows: "LinkUnzip doesn't need it. Once it is installed, {setting} lets it save straight into Downloads, which is faster for zips with thousands of files, and Open folder opens Explorer there. It also brings the linkunzip command line.", mac: "The LinkUnzip app on this Mac saves straight into Downloads, a folder per zip, which is fast even for zips with thousands of files, and Open folder opens Finder there." },
+  { windows: "The helper program saves straight into {folder}, a folder per zip, fast even with thousands of files, and Open folder opens it in Explorer. Password zips, zips inside zips and links that need your login are still extracted in the browser.", mac: "The LinkUnzip app saves straight into {folder}, a folder per zip, fast even with thousands of files, and Open folder opens it in Finder. Password zips, zips inside zips and links that need your login are extracted by Safari itself, which is slower." },
+  { windows: "Windows helper {version} installed, extracts the zips it can", mac: "LinkUnzip app {version}, extracts the zips it can" },
+  { windows: "Windows helper {version} installed, not used", mac: "LinkUnzip app {version}, not used" },
+  { windows: "The Windows helper can't extract this one: {reason}. Turn it off in Settings to extract in the browser.", mac: "The LinkUnzip app can't extract this one: {reason}." },
+  { windows: "This needs the LinkUnzip helper for Windows", mac: "The LinkUnzip app didn't answer" },
+  { windows: "The helper isn't running on this PC, so the browser extracts everything.", mac: "The LinkUnzip app isn't answering." },
+  { windows: "The connection to the LinkUnzip helper was lost.", mac: "The connection to the LinkUnzip app was lost." },
+];
+const MAC = SAFARI ? new Map(MAC_SENTENCES.map((s) => [s.windows, s.mac])) : new Map();
+
 /** `text` in the current language, with {placeholders} filled in from `vars`. */
 export function t(text, vars = {}) {
+  text = MAC.get(text) ?? text;
   const found = catalog[text];
   return fill(typeof found === "string" && found ? found : text, vars);
 }

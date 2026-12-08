@@ -18,6 +18,7 @@
 // A zip's password is kept in this worker's memory only (`passwords`), never in storage: after
 // the worker restarts, the popup asks for it again.
 
+import { SAFARI } from "./platform.js";
 import { UNINSTALL_URL, rateCheck, reviewUrl } from "./config.js";
 import { folderLabel, getFolder, removeFolder } from "./folder.js";
 import { fileNameFromUrl, folderNameFor, humanBytes, joinPath, safeName, sitePattern } from "./fmt.js";
@@ -25,6 +26,7 @@ import { dropPreview, handlePreviewFetch, previewStats, registerPreview } from "
 import { currentLanguage, loadLanguage, t, tn } from "./i18n.js";
 import { engineFor } from "./route.js";
 import { rememberZip } from "./recent.js";
+import { appFolder, appNotify, inlineEnginePort, nativePort, report, revealAppFolder } from "./safari.js";
 import { decodeSelection } from "./selection.js";
 import { loadSettings, migrate } from "./settings.js";
 import { indexCache, savedCount } from "./store.js";
@@ -70,7 +72,9 @@ async function restore() {
   for (const [id, job] of Object.entries(saved)) {
     // The helper's process ends with this worker, so its jobs are lost. The browser engine's
     // page outlives the worker and reconnects with the job still running: give it a moment.
-    if ((job.phase === "inspecting" || job.phase === "extracting") && job.via === "helper") {
+    // In Safari the helper is the Mac app, which outlives this page and keeps its replies until
+    // they are fetched: such a job is picked up again below.
+    if ((job.phase === "inspecting" || job.phase === "extracting") && job.via === "helper" && !SAFARI) {
       job.failedWhile = job.phase === "extracting" ? "extract" : "inspect";
       job.phase = "error";
       job.error = { code: "host", message: t("LinkUnzip was interrupted.") };
@@ -78,12 +82,13 @@ async function restore() {
     jobs.set(id, job);
   }
   hostInfo = savedInfo;
+  if (SAFARI && [...jobs.values()].some((j) => running(j) && j.via === "helper")) connect();
   // Engine jobs that were running before the restart and haven't been heard of since really were
   // lost. (Jobs started after the restart can be quiet for longer: reading a big index sends
   // nothing until it's done.)
   setTimeout(() => {
     for (const job of jobs.values()) {
-      if (running(job) && job.via !== "helper" && !(job.startedAt > restartedAt) && !(job.seenAt > restartedAt)) {
+      if (running(job) && (job.via !== "helper" || SAFARI) && !(job.startedAt > restartedAt) && !(job.seenAt > restartedAt)) {
         fail(job, { code: "host", message: t("LinkUnzip was interrupted.") });
       }
     }
@@ -162,7 +167,9 @@ const running = (job) => job.phase === "inspecting" || job.phase === "extracting
 
 // The offscreen page connects (and connects again whenever this worker was stopped while it had
 // a job running). It counts as ready once it has answered hello.
-chrome.runtime.onConnect.addListener((p) => {
+chrome.runtime.onConnect.addListener(onEngineConnect);
+
+function onEngineConnect(p) {
   if (p.name !== "engine") return;
   enginePort = p;
   engineInfo = null;
@@ -177,7 +184,7 @@ chrome.runtime.onConnect.addListener((p) => {
     persist();
   });
   p.postMessage({ type: "hello" });
-});
+}
 
 const engineReady = () => Boolean(enginePort && engineInfo);
 /** How long a leftover offscreen page gets to connect before it is replaced. */
@@ -192,7 +199,10 @@ function ensureEngine() {
 }
 
 async function startEngine() {
-  if (!enginePort) {
+  if (!enginePort && SAFARI) {
+    // No offscreen pages in Safari: the engine runs right here (safari.js).
+    onEngineConnect(inlineEnginePort());
+  } else if (!enginePort) {
     // Chrome stops this worker after a while without events; the offscreen page outlives it but
     // loses its connection. One with a job running connects again right away; an idle one stays
     // quiet, so after a moment start it afresh (the next question about a zip then reads its
@@ -286,7 +296,7 @@ function friendlyHostError(raw) {
 function connect() {
   if (port) return port;
   try {
-    port = chrome.runtime.connectNative(HOST);
+    port = SAFARI ? nativePort() : chrome.runtime.connectNative(HOST);
   } catch (e) {
     hostError = friendlyHostError(String(e));
     return null;
@@ -582,16 +592,26 @@ function fail(job, error, quiet = false) {
 const BADGE_TEXT = "#ffffff";
 const BADGE = { progress: "#1d6f6d", error: "#b3263a", done: "#1f7a55" };
 
+// The toolbar button is decoration: a browser that lacks one of these calls (Safari), or answers
+// it without a promise, must not stop the job that reports through it.
+function toolbar(method, details) {
+  try {
+    chrome.action[method]?.(details)?.catch?.(() => {});
+  } catch {
+    // not in this browser
+  }
+}
+
 function setBadge(text, color, status) {
-  chrome.action.setBadgeTextColor({ color: BADGE_TEXT }).catch(() => {});
-  chrome.action.setBadgeBackgroundColor({ color }).catch(() => {});
-  chrome.action.setBadgeText({ text }).catch(() => {});
-  chrome.action.setTitle({ title: t("LinkUnzip: {status}", { status }) }).catch(() => {});
+  toolbar("setBadgeTextColor", { color: BADGE_TEXT });
+  toolbar("setBadgeBackgroundColor", { color });
+  toolbar("setBadgeText", { text });
+  toolbar("setTitle", { title: t("LinkUnzip: {status}", { status }) });
 }
 
 function clearBadge() {
-  chrome.action.setBadgeText({ text: "" }).catch(() => {});
-  chrome.action.setTitle({ title: chrome.runtime.getManifest().action.default_title }).catch(() => {});
+  toolbar("setBadgeText", { text: "" });
+  toolbar("setTitle", { title: chrome.runtime.getManifest().action.default_title });
 }
 
 function updateBadge(job) {
@@ -605,21 +625,42 @@ function updateBadge(job) {
 async function shownInPopup(job) {
   if (job.id !== currentId) return false;
   const popup = chrome.runtime.getURL("popup.html");
+  if (SAFARI) {
+    // No runtime.getContexts there: the extension's own pages that are open say it.
+    try {
+      return chrome.extension.getViews().some((view) => view.location.href.startsWith(popup));
+    } catch {
+      return false;
+    }
+  }
   const open = await chrome.runtime.getContexts({ contextTypes: ["POPUP", "TAB"] }).catch(() => []);
   return open.some((c) => c.documentUrl?.startsWith(popup));
+}
+
+/**
+ * A notification about `job`. In Safari the Mac app shows it, and a click opens `folder`
+ * (`{path}`, or `{root}` in Downloads) in Finder.
+ */
+function notify(id, options, folder = {}) {
+  if (SAFARI) return void appNotify({ id, title: options.title, message: options.message, ...folder });
+  chrome.notifications.create(id, options);
 }
 
 async function notifyDone(job) {
   const r = job.result;
   if (await shownInPopup(job)) return clearBadge();
   setBadge("✓", BADGE.done, t("{name} was extracted", { name: safeName(job.name) }));
-  chrome.notifications.create(`done:${job.id}`, {
-    type: "basic",
-    iconUrl: "icons/icon128.png",
-    title: tn("Extracted {count} file", "Extracted {count} files", r.files),
-    message: `${t("{size} written to {folder}", { size: humanBytes(r.extracted_bytes), folder: safeName(r.output) })}\n${t("Zip stored on disk:")} ${humanBytes(r.zip_bytes_on_disk)}`,
-    priority: 1,
-  });
+  notify(
+    `done:${job.id}`,
+    {
+      type: "basic",
+      iconUrl: "icons/icon128.png",
+      title: tn("Extracted {count} file", "Extracted {count} files", r.files),
+      message: `${t("{size} written to {folder}", { size: humanBytes(r.extracted_bytes), folder: safeName(r.output) })}\n${t("Zip stored on disk:")} ${humanBytes(r.zip_bytes_on_disk)}`,
+      priority: 1,
+    },
+    job.via === "helper" ? { path: r.output } : { root: job.target?.sub || "" },
+  );
 }
 
 async function notifyFailed(job) {
@@ -627,7 +668,7 @@ async function notifyFailed(job) {
   const title = job.failedWhile === "extract" ? t("{name} couldn't be extracted", { name }) : t("{name} couldn't be read", { name });
   if (await shownInPopup(job)) return clearBadge();
   setBadge("!", BADGE.error, title);
-  chrome.notifications.create(`error:${job.id}`, {
+  notify(`error:${job.id}`, {
     type: "basic",
     iconUrl: "icons/icon128.png",
     title,
@@ -659,6 +700,8 @@ chrome.notifications.onClicked.addListener(async (notificationId) => {
  * file is gone, Downloads itself.
  */
 async function openDownloadsFolder(job) {
+  // Safari: the files were written by the Mac app, which asks Finder.
+  if (SAFARI) return revealAppFolder(job?.target?.sub).catch(() => {});
   const id = job?.keeper?.id;
   const [item] = id != null ? await chrome.downloads.search({ id }).catch(() => []) : [];
   if (item && item.exists !== false && item.state === "complete") {
@@ -774,6 +817,7 @@ function syncDownloadUi() {
   const hide = savingIntoDownloads();
   if (hide === downloadUiHidden) return;
   downloadUiHidden = hide;
+  if (SAFARI) return; // no download list to hide there
   chrome.downloads.setUiOptions({ enabled: !hide }).catch(() => {});
   if (!hide) eraseFinishedSaves();
 }
@@ -838,6 +882,8 @@ async function defaultTarget(name) {
   const { saveTo } = await getSettings();
   const base = saveTo === "folder" ? await getFolder("base") : null;
   if (base) return { target: { key: "base", sub }, output: folderLabel(base.name, sub) };
+  // Safari: the Mac app writes these too, into its folder (Downloads, or the one chosen in Settings).
+  if (SAFARI && hostInfo?.downloads_dir) return { target: { key: "downloads", sub }, output: joinPath(hostInfo.downloads_dir, sub) };
   return { target: { key: "downloads", sub }, output: folderLabel(t("Downloads"), sub) };
 }
 
@@ -1026,6 +1072,18 @@ async function openUiFor(url, pageUrl) {
 /** The preview tab with `query`: the one already open if there is one (our own pages are listed without the "tabs" permission). */
 async function openViewer(query) {
   const url = chrome.runtime.getURL(`viewer.html?${query}`);
+  if (SAFARI) {
+    // Safari doesn't turn an open preview tab to another file: the old tab goes, a new one comes.
+    const viewerPage = chrome.runtime.getURL("viewer.html");
+    try {
+      const old = (await chrome.tabs.query({})).filter((tab) => tab.url?.startsWith(viewerPage));
+      await chrome.tabs.create({ url, active: true });
+      if (old.length) await chrome.tabs.remove(old.map((tab) => tab.id));
+    } catch (e) {
+      report(e);
+    }
+    return;
+  }
   const tabs = await chrome.runtime.getContexts({ contextTypes: ["TAB"] }).catch(() => []);
   const viewer = tabs.find((c) => c.documentUrl?.startsWith(chrome.runtime.getURL("viewer.html")) && c.tabId >= 0);
   if (viewer) {
@@ -1144,6 +1202,21 @@ const commands = {
   async showDownloads() {
     chrome.downloads.showDefaultFolder();
     return { ok: true };
+  },
+  // Safari, Settings > Extract into: choose the folder ("pick"), back to Downloads ("reset"), or
+  // only ask ("get"). What the helper's hello said about its folder follows the answer.
+  async appFolder({ action }) {
+    await ready;
+    const answer = await appFolder(action);
+    if (answer.ok && hostInfo && hostInfo.downloads_dir !== answer.path) {
+      hostInfo = { ...hostInfo, downloads_dir: answer.path };
+      // Zips that are open but not started yet go to the new place too.
+      for (const job of jobs.values()) {
+        if (!running(job) && job.phase !== "done" && job.via !== "helper" && job.target?.key === "downloads") job.output = joinPath(answer.path, job.target.sub || "");
+      }
+      persist();
+    }
+    return answer;
   },
   // "Open folder" for a job saved into Downloads: Downloads/<zip name>.
   async openFolder({ id }) {

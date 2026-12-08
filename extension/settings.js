@@ -1,13 +1,15 @@
 // Settings shared by the background worker and the popup: the defaults, and bringing settings
 // saved by an older version up to date.
 
+import { SAFARI } from "./platform.js";
+
 export const DEFAULT_SETTINGS = {
   saveTo: "downloads", // "downloads": Chrome's downloads; "folder": the folder chosen in Settings
   connections: 4,
   loginWhenNeeded: true, // offer "Use my login on <host>" when a download needs the user's login
   loginEverywhere: false, // send the browser's cookies to every zip site without asking per site
   catchDownloads: false, // intercept .zip downloads and offer to extract instead
-  useHelper: false, // extract with the Windows helper, when it is installed and can do the job
+  useHelper: SAFARI, // extract with the helper (Windows) or the Mac app (Safari, where nothing else can write)
   language: "auto", // "auto" follows the browser; or a code from i18n.js LANGUAGES
   theme: "system", // "system" follows Windows; "light" or "dark" is the user's choice
   rememberRecent: true, // the popup lists the zips opened lately (recent.js), on this PC only

@@ -7,6 +7,16 @@ keeps its older version until the next full release.
 
 ## Unreleased
 
+### Added
+- **Safari on Mac (experimental, built from source)**: a Mac app that carries the extension as a
+  Safari Web Extension (`macos/`). The helper's core is linked into it as a library and writes
+  into Downloads or a folder chosen in Settings; password zips, zips inside zips, the preview and
+  notifications work there too. See `macos/README.md` for how it is built and what is untested.
+
+### Fixed
+- A link with a port in its address (`http://host:8080/a.zip`) asked for site access with a
+  pattern browsers don't accept; Safari refused it outright and the index was never read.
+
 ## 1.4.2 - 2026-12-01 (extension only)
 
 ### Added

@@ -521,5 +521,16 @@
   "{size} written to {folder}": "{size} gravados em {folder}",
   "{s} s": "{s} s",
   "{types} files until you click Keep on each one ({count} here)": "arquivos {types} até você clicar em Manter em cada um ({count} aqui)",
-  "{zip}: {files}. Tick what you want, then Extract.": "{zip}: {files}. Marque o que quiser e depois extraia."
+  "{zip}: {files}. Tick what you want, then Extract.": "{zip}: {files}. Marque o que quiser e depois extraia.",
+  "Extracted by the LinkUnzip app.": "Extraído pelo app LinkUnzip.",
+  "Extract with the LinkUnzip app": "Extrair com o app LinkUnzip",
+  "The LinkUnzip app": "O app LinkUnzip",
+  "The LinkUnzip app on this Mac saves straight into Downloads, a folder per zip, which is fast even for zips with thousands of files, and Open folder opens Finder there.": "O app LinkUnzip neste Mac salva direto em Downloads, uma pasta por zip, rápido mesmo com zips de milhares de arquivos, e Abrir pasta abre o Finder ali.",
+  "The LinkUnzip app saves straight into {folder}, a folder per zip, fast even with thousands of files, and Open folder opens it in Finder. Password zips, zips inside zips and links that need your login are extracted by Safari itself, which is slower.": "O app LinkUnzip salva direto em {folder}, uma pasta por zip, rápido mesmo com milhares de arquivos, e Abrir pasta a abre no Finder. Zips com senha, zips dentro de zips e links que precisam do seu login são extraídos pelo próprio Safari, mais devagar.",
+  "LinkUnzip app {version}, extracts the zips it can": "App LinkUnzip {version}, extrai os zips que consegue",
+  "LinkUnzip app {version}, not used": "App LinkUnzip {version}, sem uso",
+  "The LinkUnzip app can't extract this one: {reason}.": "O app LinkUnzip não consegue extrair este: {reason}.",
+  "The LinkUnzip app didn't answer": "O app LinkUnzip não respondeu",
+  "The LinkUnzip app isn't answering.": "O app LinkUnzip não está respondendo.",
+  "The connection to the LinkUnzip app was lost.": "A conexão com o app LinkUnzip foi perdida."
 }

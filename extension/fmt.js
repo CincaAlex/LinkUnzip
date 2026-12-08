@@ -77,7 +77,8 @@ export function folderNameFor(fileName) {
 
 /** `C:\Users\me\Downloads` + `x` -> `C:\Users\me\Downloads\x` (no doubled separators). */
 export function joinPath(base, name) {
-  return `${base.replace(/[\\/]+$/, "")}\\${name}`;
+  const sep = base.startsWith("/") ? "/" : "\\"; // a macOS path (the Safari app) or a Windows one
+  return `${base.replace(/[\\/]+$/, "")}${sep}${name}`;
 }
 
 /** The last part of a path inside the zip: `c.txt` for `a/b/c.txt`. */
@@ -107,11 +108,14 @@ export function hostOf(url) {
   }
 }
 
-/** The permission pattern for a link's site: `https://example.com/*` (null for non-web links). */
+/**
+ * The permission pattern for a link's site: `https://example.com/*` (null for non-web links).
+ * Without the port: a pattern has none, and Safari refuses one that does.
+ */
 export function sitePattern(url) {
   try {
     const u = new URL(url);
-    return /^https?:$/.test(u.protocol) ? `${u.origin}/*` : null;
+    return /^https?:$/.test(u.protocol) ? `${u.protocol}//${u.hostname}/*` : null;
   } catch {
     return null;
   }

@@ -469,8 +469,20 @@ fn picked_reply(id: &str, path: Option<&Path>) -> Value {
     json!({"type": "picked", "id": id, "path": path.map(disk::display_path)})
 }
 
-/// `%USERPROFILE%\Downloads` (the usual place), else the home folder, else the temp folder.
+/// The folder the person chose in place of Downloads (the Mac app: `crate::ffi`), if any.
+static CHOSEN_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Extract into `dir` from now on where Downloads would be used (`None`: Downloads again).
+pub fn set_downloads_dir(dir: Option<PathBuf>) {
+    *CHOSEN_DIR.lock().unwrap_or_else(|p| p.into_inner()) = dir;
+}
+
+/// The folder chosen with [`set_downloads_dir`]; else `%USERPROFILE%\Downloads` (the usual
+/// place), else the home folder, else the temp folder.
 pub fn downloads_dir() -> PathBuf {
+    if let Some(dir) = CHOSEN_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        return dir;
+    }
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);

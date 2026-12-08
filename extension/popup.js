@@ -4,6 +4,7 @@
 // Names, paths and messages come from archives and servers we do not control, so everything is
 // put on the page with textContent (via h()), never innerHTML.
 
+import { SAFARI } from "./platform.js";
 import { browserPage, isEdge } from "./config.js";
 import { h } from "./dom.js";
 import { fileList } from "./filelist.js";
@@ -495,7 +496,8 @@ function folderField(label, d, job, { compact = false, onChange = () => {} } = {
     "div",
     { class: "field" },
     h("span", { class: compact ? "sr-only" : "label", id: labelId }, label),
-    h("div", { class: "path-row folder-row" }, change, text),
+    // Safari has no folder picker: what the browser extracts goes into Downloads.
+    h("div", { class: "path-row folder-row" }, SAFARI ? null : change, text),
     h("div", { class: "folder-more" }, back),
     recent,
     by,
@@ -1661,18 +1663,50 @@ function setupSettings() {
     showSave();
     await send("folderChanged");
   };
-  for (const radio of saveRadios) radio.addEventListener("change", () => radio.checked && setSaveTo(radio.value));
-  showSave();
-  getFolder("base").then(showBase);
-  baseBtn.addEventListener("click", async () => {
-    // The picker can't open in the toolbar popup (see Folders): Settings open in the window.
-    if (!windowMode) return openLinkUnzipWindow("&settings=1");
-    const handle = await chooseBaseFolder(null);
-    if (handle) {
-      showBase(handle);
-      if (settings.saveTo !== "folder") await setSaveTo("folder");
+  if (SAFARI) {
+    // Safari: the Mac app writes the files, into Downloads or a folder picked in the Mac's own
+    // panel (the app keeps the choice, not these settings). The same two controls ask it.
+    let place = { path: "", custom: false };
+    const showPlace = (answer) => {
+      if (answer?.ok) place = answer;
+      for (const radio of saveRadios) radio.checked = (radio.value === "folder") === place.custom;
+      baseField.hidden = !place.custom;
+      baseName.textContent = place.custom ? place.path : t("Not chosen yet");
+      baseName.title = place.custom ? place.path : "";
+      baseBtn.textContent = place.custom ? t("Change...") : t("Choose folder...");
+      saveNote.textContent = place.custom ? "" : place.path;
+    };
+    const ask = async (action) => {
+      baseBtn.disabled = true;
+      showPlace(await send("appFolder", { action }));
+      baseBtn.disabled = false;
+    };
+    for (const radio of saveRadios) {
+      radio.addEventListener("change", () => {
+        if (!radio.checked) return;
+        if (radio.value === "downloads") return ask("reset");
+        // The folder comes first: until one is picked, the files keep going to Downloads.
+        baseField.hidden = false;
+        ask("pick");
+      });
     }
-  });
+    baseBtn.addEventListener("click", () => ask("pick"));
+    showPlace(null);
+    ask("get");
+  } else {
+    for (const radio of saveRadios) radio.addEventListener("change", () => radio.checked && setSaveTo(radio.value));
+    showSave();
+    getFolder("base").then(showBase);
+    baseBtn.addEventListener("click", async () => {
+      // The picker can't open in the toolbar popup (see Folders): Settings open in the window.
+      if (!windowMode) return openLinkUnzipWindow("&settings=1");
+      const handle = await chooseBaseFolder(null);
+      if (handle) {
+        showBase(handle);
+        if (settings.saveTo !== "folder") await setSaveTo("folder");
+      }
+    });
+  }
 
   // "Every site" is Chrome's permission itself, not a stored setting: ask on, remove off.
   const everySite = document.getElementById("set-sites-all");
@@ -1705,6 +1739,7 @@ function setupSettings() {
     document.getElementById("host-info").textContent = parts.join(" · ");
   };
   showHelper();
+
   const clearCache = document.getElementById("clear-cache");
   clearCache.addEventListener("click", async () => {
     clearCache.disabled = true;
