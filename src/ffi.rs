@@ -165,17 +165,20 @@ pub fn request(request: &str) -> Value {
     let sent = request.get("send");
     let ack = request.get("ack").and_then(Value::as_u64);
     let repeated = sent.is_some()
-        && request.get("key").and_then(Value::as_str).is_some_and(|key| {
-            let mut shared = bridge.shared.lock().unwrap_or_else(|p| p.into_inner());
-            if shared.seen.iter().any(|k| k == key) {
-                return true;
-            }
-            shared.seen.push_back(key.to_string());
-            if shared.seen.len() > MAX_SEEN {
-                shared.seen.pop_front();
-            }
-            false
-        });
+        && request
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| {
+                let mut shared = bridge.shared.lock().unwrap_or_else(|p| p.into_inner());
+                if shared.seen.iter().any(|k| k == key) {
+                    return true;
+                }
+                shared.seen.push_back(key.to_string());
+                if shared.seen.len() > MAX_SEEN {
+                    shared.seen.pop_front();
+                }
+                false
+            });
     if let Some(message) = sent
         && !repeated
     {

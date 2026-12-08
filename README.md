@@ -230,7 +230,8 @@ command line, and extra speed on zips with thousands of small files.
 
 Yes. The same real-server tests (a Kaggle dataset, a Hugging Face zip, GitHub's *Download ZIP* and
 a password-protected zip) pass in Google Chrome on macOS 15 and on Ubuntu 24.04, as on Windows.
-Safari and Firefox are not supported: LinkUnzip is a Chrome extension. More on
+Firefox is not supported: LinkUnzip is a Chrome extension. For Safari there is an experimental
+Mac app that carries the extension, built from source ([macos/README.md](macos/README.md)). More on
 [linkunzip.app/unzip-from-url-mac](https://linkunzip.app/unzip-from-url-mac) and
 [linkunzip.app/unzip-from-url-linux](https://linkunzip.app/unzip-from-url-linux).
 

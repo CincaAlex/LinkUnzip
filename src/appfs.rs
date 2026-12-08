@@ -20,7 +20,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -55,9 +55,9 @@ impl From<io::Error> for Refused {
     }
 }
 
-/// One plain name: no way up, no way down.
+/// One plain name: no way up, no way down (on Windows `\` separates too and `:` names a drive).
 fn component(name: &str) -> Result<&str, Refused> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
         return Err(bad(format!("not a file or folder name: {name:?}")));
     }
     Ok(name)
@@ -80,12 +80,14 @@ fn target(request: &Value) -> Result<PathBuf, Refused> {
         .filter(|parts| !parts.is_empty())
         .ok_or_else(|| bad("no path"))?;
     for part in parts {
-        path.push(component(part.as_str().ok_or_else(|| bad("a name must be text"))?)?);
+        path.push(component(
+            part.as_str().ok_or_else(|| bad("a name must be text"))?,
+        )?);
     }
     Ok(path)
 }
 
-fn part_of(path: &PathBuf) -> PathBuf {
+fn part_of(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".part");
     path.with_file_name(name)
@@ -153,7 +155,8 @@ fn answer(request: &Value) -> Result<Value, Refused> {
             if let Ok(dir) = fs::read_dir(root(request)?) {
                 for entry in dir.flatten().take(MAX_LISTED) {
                     let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-                    entries.push(json!({"name": entry.file_name().to_string_lossy(), "dir": is_dir}));
+                    entries
+                        .push(json!({"name": entry.file_name().to_string_lossy(), "dir": is_dir}));
                 }
             }
             Ok(json!({"entries": entries}))
@@ -234,7 +237,7 @@ mod tests {
 
     #[test]
     fn names_stay_inside() {
-        for name in ["", ".", "..", "a/b", "a\0b"] {
+        for name in ["", ".", "..", "a/b", "a\\b", "C:", "a\0b"] {
             assert!(component(name).is_err(), "{name:?}");
         }
         assert!(component("..a").is_ok());

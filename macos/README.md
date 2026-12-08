@@ -37,7 +37,7 @@ LinkUnzip on in **Safari > Settings > Extensions**.
 | `src/ffi.rs` | the helper's protocol as two C functions |
 | `macos/LinkUnzip/LinkUnzip Extension/SafariWebExtensionHandler.swift` | passes Safari's messages to the library |
 
-Tests: `cargo test --test ffi`, `node tools/safari_test.mjs`.
+Tests: `cargo test --test ffi --test appfs`, `node tools/safari_test.mjs`.
 
 ## What works in Safari
 

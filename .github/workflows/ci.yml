@@ -82,5 +82,10 @@ jobs:
         timeout-minutes: 10
         run: node tools/command_test.mjs
 
+      # The stand-ins the extension uses in Safari (extension/safari.js), with a pretend Mac app.
+      - name: Safari adapter tests
+        timeout-minutes: 5
+        run: node tools/safari_test.mjs
+
       - name: Python syntax (tools)
         run: python -m py_compile (Get-ChildItem tools -Filter *.py).FullName
