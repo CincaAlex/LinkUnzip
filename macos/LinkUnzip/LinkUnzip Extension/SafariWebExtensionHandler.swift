@@ -48,6 +48,31 @@ private enum Host {
         return answer ?? ["error": "could not read the answer"]
     }
 
+    /// The LinkUnzip app shows it (AppDelegate): a click on a notification from this extension
+    /// would have nowhere to go. The app is started hidden for it and leaves again.
+    static func notify(_ note: [String: Any]) {
+        var link = URLComponents()
+        link.scheme = "linkunzip-mac"
+        link.host = "notify"
+        link.queryItems = ["id", "title", "message", "path"].compactMap { name in
+            (note[name] as? String).map { URLQueryItem(name: name, value: $0) }
+        }
+        // <app>/Contents/PlugIns/<this extension>
+        let app = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        guard let url = link.url else { return }
+        let quietly = NSWorkspace.OpenConfiguration()
+        quietly.activates = false
+        quietly.hides = true
+        quietly.addsToRecentItems = false
+        NSWorkspace.shared.open([url], withApplicationAt: app, configuration: quietly) { _, error in
+            if let error {
+                os_log(.error, log: log, "notification not passed to the app: %{public}@", error.localizedDescription)
+            } else {
+                os_log(.default, log: log, "notification passed to the app")
+            }
+        }
+    }
+
     static func keepAwake(_ busy: Bool) {
         if busy, activity == nil {
             activity = ProcessInfo.processInfo.beginActivity(
@@ -83,6 +108,16 @@ class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             os_log(.error, log: log, "extension: %{public}@", text)
             let response = NSExtensionItem()
             response.userInfo = [SFExtensionMessageKey: ["events": [Any](), "busy": false]]
+            context.completeRequest(returningItems: [response], completionHandler: nil)
+            return
+        }
+
+        // "Extracted 12 files": Safari has no notifications for extensions, the Mac does. The
+        // LinkUnzip app shows it and opens the folder on a click (AppDelegate).
+        if let note = request["notify"] as? [String: Any] {
+            Host.notify(note)
+            let response = NSExtensionItem()
+            response.userInfo = [SFExtensionMessageKey: ["ok": true]]
             context.completeRequest(returningItems: [response], completionHandler: nil)
             return
         }

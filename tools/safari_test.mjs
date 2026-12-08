@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // The app: `hello` answers at once; `extract` reports progress twice, then done, over ~600 ms.
-const app = { queue: [], busy: false, calls: [], broken: false, loseAnswers: 0, last: 0, keys: new Set(), received: [] };
+const app = { queue: [], busy: false, calls: [], broken: false, loseAnswers: 0, last: 0, keys: new Set(), received: [], notes: [] };
 app.queue.push = (m) => Array.prototype.push.call(app.queue, [++app.last, m]);
 function appReceives(m) {
   app.received.push(m.type);
@@ -78,6 +78,10 @@ globalThis.chrome = {
       app.calls.push(body);
       if (app.broken) throw new Error("the app is gone");
       assert.equal(to, "application.id");
+      if (body.notify) {
+        app.notes.push(body.notify);
+        return { ok: true };
+      }
       if (body.fs) {
         const answer = appFile(body.fs);
         if (app.loseAnswers-- > 0) throw new Error("Safari lost the answer");
@@ -94,7 +98,17 @@ globalThis.chrome = {
   },
 };
 
-const { appSink, inlineEnginePort, nativePort } = await import("../extension/safari.js");
+const { appNotify, appSink, inlineEnginePort, nativePort } = await import("../extension/safari.js");
+
+// --- appNotify: the app gets the text and the folder a click opens (a path, or one in Downloads).
+{
+  await appNotify({ id: "done:1", title: "Extracted 3 files", message: "1 MB", root: "zip" });
+  await appNotify({ id: "done:2", title: "t", message: "m", path: "/Users/me/Downloads/other" });
+  await appNotify({ id: "error:3", title: "t", message: "m" });
+  assert.deepEqual(app.notes[0], { id: "done:1", title: "Extracted 3 files", message: "1 MB", path: "/Users/me/Downloads/zip" });
+  assert.equal(app.notes[1].path, "/Users/me/Downloads/other");
+  assert.equal(app.notes[2].path, null);
+}
 
 // --- appSink: a file goes to the app in pieces, gets its name at the end, and reads back.
 {

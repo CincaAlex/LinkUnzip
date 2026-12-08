@@ -185,6 +185,19 @@ export function appSink(root, label) {
   };
 }
 
+/**
+ * A notification, shown by the Mac app (Safari has no chrome.notifications). A click on it opens
+ * the folder in Finder: `path`, or the folder `root` of Downloads.
+ */
+export async function appNotify({ id, title, message, path = null, root = null }) {
+  try {
+    if (!path && root != null) path = (await appFile({ op: "where", root })).path;
+    await chrome.runtime.sendNativeMessage(APP, { notify: { id, title, message, path } });
+  } catch (e) {
+    report(e);
+  }
+}
+
 /** Finder opens the folder `root` of Downloads. */
 export async function revealAppFolder(root) {
   const { path } = await appFile({ op: "where", root: root || "" });

@@ -26,7 +26,7 @@ import { dropPreview, handlePreviewFetch, previewStats, registerPreview } from "
 import { currentLanguage, loadLanguage, t, tn } from "./i18n.js";
 import { engineFor } from "./route.js";
 import { rememberZip } from "./recent.js";
-import { inlineEnginePort, nativePort, revealAppFolder } from "./safari.js";
+import { appNotify, inlineEnginePort, nativePort, revealAppFolder } from "./safari.js";
 import { decodeSelection } from "./selection.js";
 import { loadSettings, migrate } from "./settings.js";
 import { indexCache, savedCount } from "./store.js";
@@ -625,21 +625,42 @@ function updateBadge(job) {
 async function shownInPopup(job) {
   if (job.id !== currentId) return false;
   const popup = chrome.runtime.getURL("popup.html");
+  if (SAFARI) {
+    // No runtime.getContexts there: the extension's own pages that are open say it.
+    try {
+      return chrome.extension.getViews().some((view) => view.location.href.startsWith(popup));
+    } catch {
+      return false;
+    }
+  }
   const open = await chrome.runtime.getContexts({ contextTypes: ["POPUP", "TAB"] }).catch(() => []);
   return open.some((c) => c.documentUrl?.startsWith(popup));
+}
+
+/**
+ * A notification about `job`. In Safari the Mac app shows it, and a click opens `folder`
+ * (`{path}`, or `{root}` in Downloads) in Finder.
+ */
+function notify(id, options, folder = {}) {
+  if (SAFARI) return void appNotify({ id, title: options.title, message: options.message, ...folder });
+  chrome.notifications.create(id, options);
 }
 
 async function notifyDone(job) {
   const r = job.result;
   if (await shownInPopup(job)) return clearBadge();
   setBadge("✓", BADGE.done, t("{name} was extracted", { name: safeName(job.name) }));
-  chrome.notifications.create(`done:${job.id}`, {
-    type: "basic",
-    iconUrl: "icons/icon128.png",
-    title: tn("Extracted {count} file", "Extracted {count} files", r.files),
-    message: `${t("{size} written to {folder}", { size: humanBytes(r.extracted_bytes), folder: safeName(r.output) })}\n${t("Zip stored on disk:")} ${humanBytes(r.zip_bytes_on_disk)}`,
-    priority: 1,
-  });
+  notify(
+    `done:${job.id}`,
+    {
+      type: "basic",
+      iconUrl: "icons/icon128.png",
+      title: tn("Extracted {count} file", "Extracted {count} files", r.files),
+      message: `${t("{size} written to {folder}", { size: humanBytes(r.extracted_bytes), folder: safeName(r.output) })}\n${t("Zip stored on disk:")} ${humanBytes(r.zip_bytes_on_disk)}`,
+      priority: 1,
+    },
+    job.via === "helper" ? { path: r.output } : { root: job.target?.sub || "" },
+  );
 }
 
 async function notifyFailed(job) {
@@ -647,7 +668,7 @@ async function notifyFailed(job) {
   const title = job.failedWhile === "extract" ? t("{name} couldn't be extracted", { name }) : t("{name} couldn't be read", { name });
   if (await shownInPopup(job)) return clearBadge();
   setBadge("!", BADGE.error, title);
-  chrome.notifications.create(`error:${job.id}`, {
+  notify(`error:${job.id}`, {
     type: "basic",
     iconUrl: "icons/icon128.png",
     title,
