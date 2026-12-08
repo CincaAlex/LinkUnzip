@@ -77,7 +77,8 @@ export function folderNameFor(fileName) {
 
 /** `C:\Users\me\Downloads` + `x` -> `C:\Users\me\Downloads\x` (no doubled separators). */
 export function joinPath(base, name) {
-  return `${base.replace(/[\\/]+$/, "")}\\${name}`;
+  const sep = base.startsWith("/") ? "/" : "\\"; // a macOS path (the Safari app) or a Windows one
+  return `${base.replace(/[\\/]+$/, "")}${sep}${name}`;
 }
 
 /** The last part of a path inside the zip: `c.txt` for `a/b/c.txt`. */

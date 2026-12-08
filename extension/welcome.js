@@ -2,6 +2,7 @@
 // this tab so the person goes and tries it, and the settings worth a look first: site access and
 // where extracted files go (Downloads unless they pick a folder). Both can be changed later in the popup.
 
+import "./platform.js";
 import { getFolder, pickFolder, setFolder } from "./folder.js";
 import { archiveGroups } from "./formats.js";
 import { loadLanguage, t, translatePage } from "./i18n.js";

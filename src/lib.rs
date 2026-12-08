@@ -7,6 +7,7 @@ pub mod browse;
 pub mod disk;
 pub mod error;
 pub mod extract;
+pub mod ffi;
 pub mod fmt;
 pub mod host;
 pub mod http;

@@ -18,6 +18,7 @@
 // A zip's password is kept in this worker's memory only (`passwords`), never in storage: after
 // the worker restarts, the popup asks for it again.
 
+import { SAFARI } from "./platform.js";
 import { UNINSTALL_URL, rateCheck, reviewUrl } from "./config.js";
 import { folderLabel, getFolder, removeFolder } from "./folder.js";
 import { fileNameFromUrl, folderNameFor, humanBytes, joinPath, safeName, sitePattern } from "./fmt.js";
@@ -25,6 +26,7 @@ import { dropPreview, handlePreviewFetch, previewStats, registerPreview } from "
 import { currentLanguage, loadLanguage, t, tn } from "./i18n.js";
 import { engineFor } from "./route.js";
 import { rememberZip } from "./recent.js";
+import { inlineEnginePort, nativePort } from "./safari.js";
 import { decodeSelection } from "./selection.js";
 import { loadSettings, migrate } from "./settings.js";
 import { indexCache, savedCount } from "./store.js";
@@ -70,7 +72,9 @@ async function restore() {
   for (const [id, job] of Object.entries(saved)) {
     // The helper's process ends with this worker, so its jobs are lost. The browser engine's
     // page outlives the worker and reconnects with the job still running: give it a moment.
-    if ((job.phase === "inspecting" || job.phase === "extracting") && job.via === "helper") {
+    // In Safari the helper is the Mac app, which outlives this page and keeps its replies until
+    // they are fetched: such a job is picked up again below.
+    if ((job.phase === "inspecting" || job.phase === "extracting") && job.via === "helper" && !SAFARI) {
       job.failedWhile = job.phase === "extracting" ? "extract" : "inspect";
       job.phase = "error";
       job.error = { code: "host", message: t("LinkUnzip was interrupted.") };
@@ -78,12 +82,13 @@ async function restore() {
     jobs.set(id, job);
   }
   hostInfo = savedInfo;
+  if (SAFARI && [...jobs.values()].some((j) => running(j) && j.via === "helper")) connect();
   // Engine jobs that were running before the restart and haven't been heard of since really were
   // lost. (Jobs started after the restart can be quiet for longer: reading a big index sends
   // nothing until it's done.)
   setTimeout(() => {
     for (const job of jobs.values()) {
-      if (running(job) && job.via !== "helper" && !(job.startedAt > restartedAt) && !(job.seenAt > restartedAt)) {
+      if (running(job) && (job.via !== "helper" || SAFARI) && !(job.startedAt > restartedAt) && !(job.seenAt > restartedAt)) {
         fail(job, { code: "host", message: t("LinkUnzip was interrupted.") });
       }
     }
@@ -162,7 +167,9 @@ const running = (job) => job.phase === "inspecting" || job.phase === "extracting
 
 // The offscreen page connects (and connects again whenever this worker was stopped while it had
 // a job running). It counts as ready once it has answered hello.
-chrome.runtime.onConnect.addListener((p) => {
+chrome.runtime.onConnect.addListener(onEngineConnect);
+
+function onEngineConnect(p) {
   if (p.name !== "engine") return;
   enginePort = p;
   engineInfo = null;
@@ -177,7 +184,7 @@ chrome.runtime.onConnect.addListener((p) => {
     persist();
   });
   p.postMessage({ type: "hello" });
-});
+}
 
 const engineReady = () => Boolean(enginePort && engineInfo);
 /** How long a leftover offscreen page gets to connect before it is replaced. */
@@ -192,7 +199,10 @@ function ensureEngine() {
 }
 
 async function startEngine() {
-  if (!enginePort) {
+  if (!enginePort && SAFARI) {
+    // No offscreen pages in Safari: the engine runs right here (safari.js).
+    onEngineConnect(inlineEnginePort());
+  } else if (!enginePort) {
     // Chrome stops this worker after a while without events; the offscreen page outlives it but
     // loses its connection. One with a job running connects again right away; an idle one stays
     // quiet, so after a moment start it afresh (the next question about a zip then reads its
@@ -286,7 +296,7 @@ function friendlyHostError(raw) {
 function connect() {
   if (port) return port;
   try {
-    port = chrome.runtime.connectNative(HOST);
+    port = SAFARI ? nativePort() : chrome.runtime.connectNative(HOST);
   } catch (e) {
     hostError = friendlyHostError(String(e));
     return null;
@@ -582,16 +592,26 @@ function fail(job, error, quiet = false) {
 const BADGE_TEXT = "#ffffff";
 const BADGE = { progress: "#1d6f6d", error: "#b3263a", done: "#1f7a55" };
 
+// The toolbar button is decoration: a browser that lacks one of these calls (Safari), or answers
+// it without a promise, must not stop the job that reports through it.
+function toolbar(method, details) {
+  try {
+    chrome.action[method]?.(details)?.catch?.(() => {});
+  } catch {
+    // not in this browser
+  }
+}
+
 function setBadge(text, color, status) {
-  chrome.action.setBadgeTextColor({ color: BADGE_TEXT }).catch(() => {});
-  chrome.action.setBadgeBackgroundColor({ color }).catch(() => {});
-  chrome.action.setBadgeText({ text }).catch(() => {});
-  chrome.action.setTitle({ title: t("LinkUnzip: {status}", { status }) }).catch(() => {});
+  toolbar("setBadgeTextColor", { color: BADGE_TEXT });
+  toolbar("setBadgeBackgroundColor", { color });
+  toolbar("setBadgeText", { text });
+  toolbar("setTitle", { title: t("LinkUnzip: {status}", { status }) });
 }
 
 function clearBadge() {
-  chrome.action.setBadgeText({ text: "" }).catch(() => {});
-  chrome.action.setTitle({ title: chrome.runtime.getManifest().action.default_title }).catch(() => {});
+  toolbar("setBadgeText", { text: "" });
+  toolbar("setTitle", { title: chrome.runtime.getManifest().action.default_title });
 }
 
 function updateBadge(job) {
@@ -774,6 +794,7 @@ function syncDownloadUi() {
   const hide = savingIntoDownloads();
   if (hide === downloadUiHidden) return;
   downloadUiHidden = hide;
+  if (SAFARI) return; // no download list to hide there
   chrome.downloads.setUiOptions({ enabled: !hide }).catch(() => {});
   if (!hide) eraseFinishedSaves();
 }

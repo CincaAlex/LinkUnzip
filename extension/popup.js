@@ -4,6 +4,7 @@
 // Names, paths and messages come from archives and servers we do not control, so everything is
 // put on the page with textContent (via h()), never innerHTML.
 
+import "./platform.js";
 import { browserPage, isEdge } from "./config.js";
 import { h } from "./dom.js";
 import { fileList } from "./filelist.js";
