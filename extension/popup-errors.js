@@ -4,6 +4,7 @@
 import { isEdge } from "./config.js";
 import { files, hostOf, sitePattern } from "./fmt.js";
 import { t } from "./i18n.js";
+import { needsParts } from "./names.js";
 
 // What using a login means, said before it is used (store policy: disclose first).
 export const loginUse = (host) =>
@@ -52,6 +53,15 @@ export function describeError(job, e, settings) {
     case "host_silent":
       return { title: t("LinkUnzip stopped"), text: e.message, actions: ["retry", "download"] };
     case "no_range":
+      // 7z, RAR, ISO and archives in parts can't be read in one pass: only a normal download.
+      if (needsParts(job.name || "") || needsParts(job.url || "") || job.parts?.length) {
+        return {
+          title: t("This server sends the archive only from the start"),
+          text: t("It can't send parts of the file. LinkUnzip reads 7z, RAR, ISO and archives in several files by asking for parts, so this one has to be downloaded normally."),
+          more: t("Zips, tar and .tar.gz files from a server like this can still be extracted in one pass."),
+          actions: ["download"],
+        };
+      }
       return {
         title: t("This server sends the zip only from the start"),
         text: t("It can't send parts of the file (like GitHub's Download ZIP, which builds the zip while it sends it), so there is no file list first. LinkUnzip can still extract all of it in one pass."),
@@ -68,8 +78,15 @@ export function describeError(job, e, settings) {
         actions: ["stream"],
       };
     case "password_needed":
+      // 7z and RAR can lock the file list too: then the password comes before the list.
+      if (job.failedWhile === "inspect") {
+        return { title: t("This archive's file list is password-protected"), text: t("Type its password to see what is inside."), password: true, actions: ["withPassword"] };
+      }
       return { title: t("This zip is password-protected"), text: t("Type its password to extract the protected files."), password: true, folder: true, actions: ["withPassword"] };
     case "password_wrong":
+      if (job.failedWhile === "inspect") {
+        return { title: t("That password doesn't fit"), text: t("The file list didn't open with it. Try again."), password: true, actions: ["withPassword"] };
+      }
       return { title: t("That password doesn't fit"), text: t("LinkUnzip checked it on the first protected file before writing anything. Try again."), password: true, folder: true, actions: ["withPassword"] };
     case "html_page":
       return {
@@ -107,9 +124,22 @@ export function describeError(job, e, settings) {
       };
     case "not_zip":
       return {
-        title: t("This file isn't a ZIP"),
-        text: t("LinkUnzip only reads .zip archives, and this link gives something else. You can still download it normally."),
+        title: t("This file isn't an archive LinkUnzip reads"),
+        text: t("LinkUnzip reads .zip, .7z, .rar, .tar, .tar.gz, .gz and .iso files, and this link gives something else. You can still download it normally."),
         actions: ["download"],
+      };
+    case "udf":
+      return {
+        title: t("This disc image uses UDF"),
+        text: t("LinkUnzip reads ISO 9660 and Joliet disc images, and this one keeps its files in UDF. You can still download it normally."),
+        actions: ["download"],
+      };
+    case "part_missing":
+      return {
+        title: t("A part of this archive is missing"),
+        text: t("The archive comes in several files and LinkUnzip couldn't find one of them. Open it from the page that lists every part."),
+        more: e.message,
+        actions: job.pageUrl ? ["page", "retry"] : ["retry"],
       };
     case "server_error":
       return {
@@ -171,10 +201,49 @@ export function describeError(job, e, settings) {
     case "internal":
       return {
         title: t("LinkUnzip hit a bug"),
-        text: t("Nothing more was written. Report it so it can be fixed: LinkUnzip copies the details and opens a new issue on GitHub, where you paste them."),
+        text: t("Nothing more was written. Report it so it can be fixed: linkunzip.app shows the report first and sends it only when you click Send there."),
         actions: ["report", "retry"],
       };
     default:
       return { title: t("Couldn't extract this"), text: e.message || t("Something went wrong."), actions: ["download"] };
   }
+}
+
+/** The power of ten below `n` (5 GB is 9: between 1 and 10 GB), so a report never holds exact sizes. */
+const decade = (n) => (n > 0 ? Math.floor(Math.log10(n)) : undefined);
+
+/**
+ * A bug report, for linkunzip.app/report: codes, our own file:line places and rough sizes. Never
+ * the link, file or folder names, or exact sizes. `browser` and the site's name are sent only if
+ * left ticked on that page. worker/index.js on the site keeps only these fields in these shapes.
+ */
+export function reportData(job, e, { version, browser, helper }) {
+  const r = job.report || {};
+  const p = job.progress;
+  const bug = e.code === "internal";
+  return {
+    v: version,
+    code: e.code || "unknown",
+    status: e.http_status,
+    step: job.failedWhile === "extract" ? "extract" : "inspect",
+    via: job.via === "helper" ? "helper" : "browser",
+    helper: job.via === "helper" ? helper : undefined,
+    // The error's first line with links and anything in quotes taken out: those can be names.
+    error: bug ? String(e.message).split("\n")[0].replace(/\S+:\/\/\S*/g, "<link>").replace(/(["'`])[^"'`\n]*\1/g, "$1...$1").slice(0, 200) : undefined,
+    at: bug ? [...String(e.detail).matchAll(/extension:\/\/[a-p]{32}\/([\w./-]+\.js:\d+)/g)].map((m) => m[1]).slice(0, 12) : undefined,
+    moves: job.trail,
+    never: job.never,
+    format: r.format || e.info?.format,
+    size: decade(r.archive_size),
+    files: decade(r.files),
+    encrypted: r.encrypted > 0,
+    parts: r.parts,
+    inner: Boolean(job.inner?.length),
+    mode: r.mode,
+    progress: p?.total_compressed ? Math.floor((p.downloaded / p.total_compressed) * 10) * 10 : undefined,
+    saveTo: job.lastExtract?.asZip ? "zip" : { downloads: "downloads", helper: "helper" }[job.target?.key] || (job.target ? "folder" : undefined),
+    connections: job.lastExtract?.connections,
+    browser,
+    site: e.host || hostOf(job.url) || undefined,
+  };
 }

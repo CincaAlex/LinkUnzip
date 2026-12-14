@@ -11,13 +11,13 @@
 // Encrypted files: the password is checked on the first one before anything is written. A later
 // file the password doesn't open (a zip can have more than one) is left out and reported.
 
+import { formatOfIndex } from "./archive.js";
 import { crc32 } from "./crc32.js";
 import { checksCrc } from "./crypto.js";
-import { checkEnd, checkGrowth, checkPassword, decryptorFor, entryChunks, seekToData } from "./entry.js";
+import { checkGrowth } from "./entry.js";
 import { Coded, isTransient } from "./errors.js";
-import { check, dropTop, splitSpans, wrappingFolder } from "./plan.js";
+import { Safety, check, dropTop, wrappingFolder } from "./plan.js";
 import { ByteReader, RETRY, delayAfter, normalizeEtag, sleep } from "./source.js";
-import { METHOD_STORED, needsPassword } from "./zip.js";
 
 const PROGRESS_MS = 250;
 /** A stored file that got this much further since its last drop counts its drops afresh. */
@@ -96,6 +96,8 @@ async function alreadyDone(sink, file, signal, journalOnly = false) {
   // Finished by an earlier run of this same archive (its journal says so) and still there.
   if (sink.journaled?.(file.entry) && (await sink.exists(file.parts))) return true;
   if (journalOnly) return false;
+  // Without a checksum (tar, ISO) a file of the same size proves nothing: only the journal counts.
+  if (file.entry.crc == null) return false;
   const size = await sink.stat(file.parts);
   if (size !== file.entry.usize) return false;
   let crc = 0;
@@ -134,32 +136,44 @@ async function mapLimit(items, limit, fn) {
  * `onProgress` gets a progress message about four times a second.
  */
 export async function extract({ src, index, filter, sink, jobs = 4, resume = false, password = null, signal, onProgress = () => {} }) {
-  let checked = check(index, filter);
-  const locked = checked.files.find((f) => needsPassword(f.entry));
-  if (locked) await checkPassword(src, locked.entry, password);
+  const fmt = formatOfIndex(index);
+  let checked = check(index, filter, fmt);
+  const locked = checked.files.find((f) => fmt.isLocked(f.entry));
+  if (locked) await fmt.checkPassword(src, locked.entry, password);
   const begun = await sink.begin?.({ key: src.identityKey?.() ?? null, identity: identityOf(src), resume });
   // blender-4.2.zip holds blender-4.2/...: its contents go straight into Downloads/blender-4.2,
   // unless that folder already holds blender-4.2 itself (an earlier version's extraction, which
   // Resume carries on the way it started).
-  const top = wrappingFolder(index.entries, sink.folder);
+  const top = wrappingFolder(index.entries, sink.folder, fmt.isDir);
   if (top && !(await sink.holdsOnly?.(top).catch(() => false))) checked = dropTop(checked);
   // A fresh start into a folder an unfinished run of this same zip left behind carries on too:
   // the files its journal lists are skipped.
   const earlier = !resume && begun?.earlier > 0;
   let summary;
   try {
-    summary = await run({ src, checked, sink, jobs, resume: resume || earlier, journalOnly: earlier, password, signal, onProgress });
+    summary = await run({ src, fmt, index, checked, sink, jobs, resume: resume || earlier, journalOnly: earlier, password, signal, onProgress });
   } catch (e) {
     await sink.end?.(false).catch(() => {});
     throw e;
   }
   // Every file is checked and in place; a sink that couldn't tidy up (remove its journal) only
   // leaves a note behind, so say so in the console instead of failing the job.
+  // One zip as the output: its central directory, without which it is no zip. Failing here fails the job.
+  if (sink.finish) {
+    try {
+      await sink.finish();
+    } catch (e) {
+      await sink.abortAll?.();
+      await sink.end?.(false).catch(() => {});
+      throw e;
+    }
+    summary.output_zip_bytes = sink.bytesOnDisk;
+  }
   await sink.end?.(true).catch((e) => console.warn("LinkUnzip: finishing the output failed", e));
   return summary;
 }
 
-async function run({ src, checked, sink, jobs, resume, journalOnly, password, signal, onProgress }) {
+async function run({ src, fmt, index, checked, sink, jobs, resume, journalOnly, password, signal, onProgress }) {
   const inner = new AbortController();
   const stop = () => inner.abort(signal.reason);
   if (signal.aborted) stop();
@@ -178,7 +192,7 @@ async function run({ src, checked, sink, jobs, resume, journalOnly, password, si
     });
     files = keep;
   }
-  const spans = splitSpans(files, jobs);
+  const spans = fmt.units(files, jobs, index);
   const stats = new Stats({ files }, src);
   stats.skipped = skipped;
   for (const dir of checked.dirs) await sink.mkdir(dir);
@@ -193,12 +207,14 @@ async function run({ src, checked, sink, jobs, resume, journalOnly, password, si
   // closes slow down those pile up by the hundreds of MB.)
   const closing = new Set();
   const waiting = [];
+  const safety = new Safety();
   const finish = async (out, file) => {
     const p = out
       .close()
       .then(
         () => {
           stats.filesDone += 1;
+          safety.add(file.entry.name, file.entry.crc != null);
           sink.finished?.(file);
         },
         (e) => {
@@ -216,6 +232,9 @@ async function run({ src, checked, sink, jobs, resume, journalOnly, password, si
 
   const runSpan = async (span) => {
     let reader = null;
+    // A block that is compressed as a whole (7z solid): its decoder runs across the span's files
+    // and starts again from the block's first byte with every new request.
+    let unit = null;
     try {
       for (const file of span.files) {
         stats.active.add(file.entry.name);
@@ -226,11 +245,13 @@ async function run({ src, checked, sink, jobs, resume, journalOnly, password, si
           try {
             if (!reader) {
               stats.requests += 1;
-              const from = carry.out ? carry.dataStart + carry.written : file.entry.offset;
+              // A solid block (span.from) is always read from its first byte.
+              const from = carry.out ? carry.dataStart + carry.written : (span.from ?? file.entry.offset);
               const resp = await src.openRange(from, span.end, inner.signal);
               reader = new ByteReader(resp.body, from);
+              unit = fmt.openUnit ? await fmt.openUnit(reader, span, password, src, inner.signal) : null;
             }
-            await extractEntry(reader, file, sink, stats, tally, inner.signal, finish, carry, password);
+            await extractEntry(fmt, reader, unit, file, sink, stats, tally, inner.signal, finish, carry, password);
             break;
           } catch (e) {
             if (e?.code === "password_wrong" && !carry.out) {
@@ -240,8 +261,9 @@ async function run({ src, checked, sink, jobs, resume, journalOnly, password, si
             }
             reader?.cancel();
             reader = null;
+            unit = null;
             const again = isTransient(e) && attempt < RETRY.attempts && !inner.signal.aborted;
-            if (again && carry.out && file.entry.method === METHOD_STORED && !needsPassword(file.entry)) {
+            if (again && carry.out && fmt.carriesOn(file.entry)) {
               // Keep what arrived; the next request starts where it stopped.
               carry.downloaded += tally.downloaded;
               carry.extracted += tally.extracted;
@@ -310,12 +332,16 @@ async function run({ src, checked, sink, jobs, resume, journalOnly, password, si
     zip_bytes_on_disk: 0,
     renamed: checked.renames.length + sink.renames.length,
     renamed_sample: [...checked.renames, ...sink.renames].slice(0, 3),
+    // Links and the like, listed in the archive but not written (see the format's leftOut).
+    left_out: checked.leftOut?.length || 0,
+    left_out_sample: (checked.leftOut || []).slice(0, 5).map(([name, why]) => `${name} (${why})`),
     // Files Chrome's downloads hold back until the user says to keep them (see dl-sink.js).
     held: sink.held?.length || 0,
     held_sample: (sink.held || []).slice(0, 5),
     held_ids: (sink.held || []).slice(0, 1000).map((f) => f.id),
     other_password: stats.otherPassword.length,
     other_password_sample: stats.otherPassword.slice(0, 5),
+    ...safety.summary(),
     stream: false,
   };
 }
@@ -325,11 +351,10 @@ async function run({ src, checked, sink, jobs, resume, journalOnly, password, si
  * data), streamed, checked and handed to `finish`. On failure the file stays open in `carry`; the
  * caller decides whether it goes on or is thrown away.
  */
-async function extractEntry(reader, file, sink, stats, tally, signal, finish, carry, password) {
+async function extractEntry(fmt, reader, unit, file, sink, stats, tally, signal, finish, carry, password) {
   const entry = file.entry;
   if (!carry.out) {
-    await seekToData(reader, entry);
-    carry.dec = await decryptorFor(reader, entry, password);
+    carry.dec = await fmt.openEntry(reader, entry, password, unit);
     carry.dataStart = reader.pos;
     carry.out = await sink.create(file.parts, entry);
     carry.crc = 0;
@@ -341,7 +366,7 @@ async function extractEntry(reader, file, sink, stats, tally, signal, finish, ca
     tally.downloaded += n;
   };
   try {
-    for await (const chunk of entryChunks(reader, entry, onData, carry.written, carry.dec)) {
+    for await (const chunk of fmt.chunks(reader, entry, onData, carry.written, carry.dec)) {
       if (signal.aborted) throw signal.reason;
       checkGrowth(entry, carry.written + chunk.length);
       await out.write(chunk);
@@ -354,7 +379,7 @@ async function extractEntry(reader, file, sink, stats, tally, signal, finish, ca
     // Padding after a complete deflate stream: fine when everything else checks out.
     if (!(e.junk && carry.written === entry.usize && (carry.crc === entry.crc || !checksCrc(entry)))) throw e;
   }
-  checkEnd(entry, carry.written, carry.crc);
+  fmt.checkEnd(entry, carry.written, carry.crc);
   // Checked: from here on the file only needs its name (close), which may finish later.
   carry.out = null;
   await finish(out, file);

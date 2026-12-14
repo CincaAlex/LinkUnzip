@@ -273,6 +273,7 @@ export class Source {
 
   static from(info, signal) {
     if (info.outer) return new SubSource(Source.from(info.outer, signal), info.base, info.size, info.path);
+    if (info.parts) return new MultiSource(info.parts.map((p) => Source.from(p, signal)), info.split);
     const src = new Source(info.url, info.credentials, signal);
     Object.assign(src, { size: info.size, etag: info.etag, lastModified: info.lastModified, ifRange: info.ifRange ?? null });
     return src;
@@ -353,8 +354,8 @@ export class Source {
 }
 
 /**
- * A zip stored (not compressed, not encrypted) inside another one: its bytes are one continuous
- * range of the outer file, so it is read with Range requests like any zip. Same interface as
+ * An archive stored (not compressed, not encrypted) inside another one: its bytes are one
+ * continuous range of the outer file, so it is read with Range requests like any zip. Same interface as
  * Source; every range is moved by `base` and has to stay inside the inner file.
  */
 export class SubSource {
@@ -372,16 +373,22 @@ export class SubSource {
   }
 
   /**
-   * The inner zip `entry` of `outer`: one small read of its local header says where its data
-   * starts. `regionEnd` is where the next entry (or the central directory) begins.
+   * The inner archive `entry` of `outer`: for a zip, one small read of its local header says where
+   * its data starts; another format (`fmt`) says so itself. `regionEnd` is where its region ends.
    */
-  static async open(outer, entry, path, regionEnd) {
-    const head = await outer.getBytes(entry.offset, Math.min(outer.size, entry.offset + LOCAL_FIXED_LEN) - 1);
-    const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
-    if (head.length < LOCAL_FIXED_LEN || dv.getUint32(0, true) !== LOCAL_SIG) {
-      throw failed(`${path}: expected a local file header but found something else (corrupt archive)`);
+  static async open(outer, entry, path, regionEnd, fmt = null) {
+    let base;
+    if (fmt && fmt.kind !== "zip") {
+      // Another format (a zip on an ISO, in a .tar, stored in a RAR): it knows where the bytes are.
+      base = await fmt.dataStart(outer, entry);
+    } else {
+      const head = await outer.getBytes(entry.offset, Math.min(outer.size, entry.offset + LOCAL_FIXED_LEN) - 1);
+      const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+      if (head.length < LOCAL_FIXED_LEN || dv.getUint32(0, true) !== LOCAL_SIG) {
+        throw failed(`${path}: expected a local file header but found something else (corrupt archive)`);
+      }
+      base = entry.offset + LOCAL_FIXED_LEN + dv.getUint16(26, true) + dv.getUint16(28, true);
     }
-    const base = entry.offset + LOCAL_FIXED_LEN + dv.getUint16(26, true) + dv.getUint16(28, true);
     if (base + entry.csize > Math.min(regionEnd ?? outer.size, outer.size)) {
       throw failed(`${path}: its data runs past its own place in the archive (corrupt or hostile archive)`);
     }
@@ -430,6 +437,151 @@ export class SubSource {
   identityKey() {
     const outer = this.outer.identityKey();
     return outer == null ? null : `${outer}\n>${this.path}`;
+  }
+}
+
+/**
+ * An archive in several files (x.zip.001, .002, ...; x.z01 ... x.zip; x.part1.rar, ...), seen
+ * as one long file: the parts one after another. Same interface as Source, so the index readers,
+ * the extraction, the viewer and the preview worker read it unchanged. A read that crosses from
+ * one part into the next becomes one Range request per part, each checked like any other (206,
+ * the range asked for, the part's version through If-Range).
+ *
+ * `split` says how the format numbers its parts: "cut" (a file cut into pieces, offsets run
+ * through), "disks" (a split zip: offsets count from the start of each part) or "volumes" (RAR:
+ * each part is an archive of its own).
+ */
+export class MultiSource {
+  constructor(parts, split = "cut") {
+    this.parts = parts;
+    this.split = split;
+    this.starts = [];
+    let at = 0;
+    for (const p of parts) {
+      this.starts.push(at);
+      at += p.size;
+    }
+    this.size = at;
+    this.url = parts[0].url;
+    this.credentials = parts[0].credentials;
+    this.signal = parts[0].signal;
+    this.indexBytes = parts.reduce((n, p) => n + p.indexBytes, 0);
+    this.indexRequests = parts.reduce((n, p) => n + p.indexRequests, 0);
+  }
+
+  /** Every part probed (a few at a time), in order. Throws the first part's error, naming the part. */
+  static async probe(urls, { credentials = "omit", signal, split = "cut" } = {}) {
+    const parts = new Array(urls.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < urls.length) {
+        const i = next++;
+        try {
+          parts[i] = await Source.probe(urls[i], { credentials, signal });
+        } catch (e) {
+          if (e instanceof Coded) e.part = i;
+          throw e;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, urls.length) }, worker));
+    return new MultiSource(parts, split);
+  }
+
+  /** The part holding byte `offset`. */
+  partAt(offset) {
+    let lo = 0;
+    let hi = this.parts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (this.starts[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  }
+
+  /** Where part `i` starts in the whole. */
+  partStart(i) {
+    if (i < 0 || i >= this.parts.length) throw failed(`the archive refers to part ${i + 1}, but it has ${this.parts.length} parts (corrupt archive)`);
+    return this.starts[i];
+  }
+
+  /** The pieces of start..end (inclusive), one per part it touches: [part, from, to] in part offsets. */
+  pieces(start, end) {
+    if (start < 0 || end < start || end >= this.size) throw failed(`asked for bytes ${start}-${end} of a ${this.size}-byte archive in parts (corrupt archive?)`);
+    const out = [];
+    for (let i = this.partAt(start); i < this.parts.length && this.starts[i] <= end; i++) {
+      const from = Math.max(start, this.starts[i]) - this.starts[i];
+      const to = Math.min(end, this.starts[i] + this.parts[i].size - 1) - this.starts[i];
+      if (to >= from) out.push([i, from, to]);
+    }
+    return out;
+  }
+
+  get etag() {
+    return this.joined((p) => p.etag);
+  }
+
+  get lastModified() {
+    return this.joined((p) => p.lastModified);
+  }
+
+  get ifRange() {
+    return this.joined((p) => p.ifRange);
+  }
+
+  /** One value for all parts, or null when a part has none. */
+  joined(get) {
+    const values = this.parts.map(get);
+    return values.every(Boolean) ? values.join(" ") : null;
+  }
+
+  /**
+   * Bytes start..end as one response body: the next part's request is only made once the one
+   * before it has been read, so a cancelled read never opens the rest.
+   */
+  async openRange(start, end, signal = this.signal) {
+    const pieces = this.pieces(start, end);
+    let reader = null;
+    let i = 0;
+    const first = await this.parts[pieces[0][0]].openRange(pieces[0][1], pieces[0][2], signal);
+    reader = first.body.getReader();
+    const body = new ReadableStream({
+      pull: async (controller) => {
+        for (;;) {
+          const r = await reader.read();
+          if (!r.done) return controller.enqueue(r.value);
+          if (++i >= pieces.length) return controller.close();
+          const [part, from, to] = pieces[i];
+          reader = (await this.parts[part].openRange(from, to, signal)).body.getReader();
+        }
+      },
+      cancel: () => reader?.cancel().catch(() => {}),
+    });
+    return { status: 206, body };
+  }
+
+  async getBytes(start, end, onData = () => {}) {
+    const out = new Uint8Array(end - start + 1);
+    let at = 0;
+    for (const [part, from, to] of this.pieces(start, end)) {
+      const bytes = await this.parts[part].getBytes(from, to, onData);
+      out.set(bytes, at);
+      at += bytes.length;
+    }
+    this.indexBytes += out.length;
+    this.indexRequests += 1;
+    return out;
+  }
+
+  toJSON() {
+    return { parts: this.parts.map((p) => p.toJSON()), split: this.split };
+  }
+
+  /** Every part's version: a part that changed is a different archive. */
+  identityKey() {
+    const keys = this.parts.map((p) => p.identityKey());
+    return keys.every((k) => k != null) ? keys.join("\n--\n") : null;
   }
 }
 

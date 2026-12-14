@@ -18,6 +18,8 @@ import path from "node:path";
 
 import { downloadsName } from "../../extension/engine/dl-sink.js";
 import { FEATURES } from "../../extension/engine/engine.js";
+import { COLUMNS, rowsOf, writeParquet } from "../parquet_write.mjs";
+import { makeZip } from "../test_zips.mjs";
 import { CHROME, EXT, EXT_ID, ROW, buttonLabels, clickButton, clickRow, fromMore, listFiles, openFolderRow, root, rowNames, serve, sha256, sleep, stopServers, text, waitFor, waitForPort } from "./lib.mjs";
 
 const require = createRequire(`${process.env.E2E_MODULES || root}/`);
@@ -476,6 +478,16 @@ async function run() {
     check(Boolean(caught), "a .zip download was caught and turned into an inspected job");
     await page.close();
 
+    // ---- 4b. Parquet preview ---------------------------------------------------------------------
+    await parquetPreview(browser, popup, jobsNow);
+
+    // ---- 4c. the real runs above only moved jobs the ways the state diagram allows ----------------
+    {
+      const all = Object.values((await jobsNow()).jobs || {});
+      const never = all.filter((j) => j.never).map((j) => `${j.name}: ${j.never}`);
+      check(all.length > 0 && never.length === 0 && all.every((j) => j.trail?.length), `every kept job has its trail and none reached done except from extracting${never.length ? `: ${never.join(", ")}` : ""}`);
+    }
+
     // ---- 5. views the real runs don't reach (stubbed) -------------------------------------------
     await stubbedViews(browser);
   } catch (e) {
@@ -483,10 +495,65 @@ async function run() {
     throw e;
   } finally {
     await browser.close().catch(() => {});
-    for (const name of ["first.zip", "chosen.zip", "stopped.zip", "onepass.zip"]) fs.rmSync(path.join(DATA, name), { force: true });
+    for (const name of ["first.zip", "chosen.zip", "stopped.zip", "onepass.zip", "parquet.zip"]) fs.rmSync(path.join(DATA, name), { force: true });
   }
 }
 
+
+/**
+ * The preview page on .parquet files in a zip: a big stored one (read in parts with Range
+ * requests), a small deflated one (read whole), one with Brotli pages (columns only) and a file
+ * named .parquet that isn't one.
+ */
+async function parquetPreview(browser, popup, jobsNow) {
+  const big = writeParquet(COLUMNS, Array.from({ length: 8 }, (_, g) => rowsOf(g * 25000, 25000)), "snappy");
+  const small = writeParquet(COLUMNS, [rowsOf(0, 120)], "gzip");
+  fs.writeFileSync(
+    path.join(DATA, "parquet.zip"),
+    makeZip([
+      { name: "data/big.parquet", data: big, method: 0 },
+      { name: "data/small.parquet", data: small },
+      { name: "data/brotli.parquet", data: writeParquet(COLUMNS, [rowsOf(0, 50)], "brotli"), method: 0 },
+      { name: "data/fake.parquet", data: Buffer.from("not parquet at all\n".repeat(50)) },
+    ]),
+  );
+  const { id } = await popup.evaluate((url) => chrome.runtime.sendMessage({ cmd: "inspect", url }), `http://127.0.0.1:${FAST}/parquet.zip`);
+  let job = null;
+  for (let i = 0; i < 120 && !["ready", "error"].includes(job?.phase); i++) {
+    await sleep(250);
+    job = (await jobsNow()).jobs?.[id];
+  }
+  check(job?.phase === "ready", `parquet.zip: index read (${job?.phase})`);
+  const viewer = await browser.newPage();
+  await viewer.setViewport({ width: 1100, height: 800 });
+  const open = async (p) => {
+    await viewer.goto(`chrome-extension://${EXT_ID}/viewer.html?job=${encodeURIComponent(id)}&path=${encodeURIComponent(p)}`);
+    await viewer.waitForFunction(() => !document.querySelector("#view .spinner") && document.getElementById("stats").textContent !== "" || document.querySelector("#view .card"), { timeout: 30000 }).catch(() => {});
+    return viewer.evaluate(() => ({
+      text: document.getElementById("view").innerText.slice(0, 400),
+      stats: document.getElementById("stats").textContent,
+      heads: [...document.querySelectorAll("#view table.parquet th")].map((th) => th.textContent),
+      rows: document.querySelectorAll("#view table.parquet tbody tr").length,
+      last: [...(document.querySelector("#view table.parquet tbody tr:last-child")?.children || [])].map((td) => td.textContent),
+      nulls: document.querySelectorAll("#view table.parquet td.null").length,
+      cols: document.querySelectorAll("#view table.parquet-cols tbody tr").length,
+    }));
+  };
+  const b = await open("data/big.parquet");
+  const mb = parseFloat((/([\d.]+) MB downloaded/.exec(b.stats) || [])[1] || "99");
+  check(b.rows === 200 && b.heads[0] === "idINT32" && b.heads[3] === "nameSTRING", `big.parquet: 200 rows, columns with types (${b.heads.slice(0, 3).join(" | ")})`);
+  check(b.last[0] === "199" && b.last[1] === "9007199254741192" && b.last[3] === "name 199 é" && b.nulls === 40, `big.parquet: row 200 values and 40 notes shown as null (${b.last.join(" | ")})`);
+  check(/200,000 rows · 6 columns · First 200 rows/.test(b.stats) && !/CRC-32/.test(b.stats) && mb < big.length / 1048576 / 4, `big.parquet: read in parts (${b.stats}; file ${(big.length / 1048576).toFixed(1)} MB)`);
+  await shot(viewer, "parquet-big");
+  const s = await open("data/small.parquet");
+  check(s.rows === 120 && /All 120 rows · Whole file, CRC-32 checked/.test(s.stats), `small.parquet (deflated): read whole (${s.stats})`);
+  const br = await open("data/brotli.parquet");
+  check(/compressed with Brotli/.test(br.text) && br.cols === 6 && br.rows === 0, `brotli.parquet: columns listed, Brotli named (${br.text.split("\n")[0]})`);
+  await shot(viewer, "parquet-brotli");
+  const f = await open("data/fake.parquet");
+  check(/isn't a Parquet file/.test(f.text), `fake.parquet: "${f.text.split("\n")[0]}"`);
+  await viewer.close();
+}
 
 async function stubbedViews(browser) {
   const session = (job, engineInfo = ENGINE_INFO) => ({ jobs: { [job.id]: job }, current: job.id, engineInfo, hostError: null });
@@ -523,7 +590,7 @@ async function stubbedViews(browser) {
     ["html_page", /web page, not the file/, ["Use my login on files.example.com", "Open link", "Download normally"]],
     ["link_expired", /link has expired/, ["Open the page"], { pageUrl: "https://files.example.com/downloads" }],
     ["not_found", /gone from the server/, ["Open link"], { error: { http_status: 404 } }],
-    ["not_zip", /isn.t a ZIP/, ["Download normally"]],
+    ["not_zip", /isn.t an archive LinkUnzip reads/, ["Download normally"]],
     ["server_error", /files\.example\.com had a problem/, ["Try again", "Download normally"], { error: { http_status: 503 } }],
     ["network", /Can.t reach files\.example\.com/, ["Try again"]],
     ["disk_full", /Not enough free space/, ["Extract here"], { failedWhile: "extract", error: { message: "needs 2.1 GB, 1.2 GB free on C:" } }],
@@ -531,9 +598,14 @@ async function stubbedViews(browser) {
     ["unsupported_entries", /can.t read these files/, ["Download normally"]],
     ["internal", /hit a bug/, ["Report it", "Try again"]],
     ["no_range", /only from the start/, ["Extract everything (one pass)", "Download normally"]],
+    ["no_range", /archive only from the start/, ["Download normally"], { name: "data.7z", url: "https://files.example.com/private/data.7z" }],
+    ["no_range", /archive only from the start/, ["Download normally"], { name: "data.part1.rar", url: "https://files.example.com/private/data.part1.rar" }],
     ["inner_compressed", /can only be read in one pass/, ["Extract everything (one pass)"]],
     ["password_needed", /password-protected/, ["Extract"], { failedWhile: "extract", lastExtract: { include: [] } }],
     ["password_wrong", /doesn.t fit/, ["Extract"], { failedWhile: "extract", lastExtract: { include: [] } }],
+    ["password_needed", /file list is password-protected/, ["Open"]],
+    ["udf", /uses UDF/, ["Download normally"]],
+    ["part_missing", /part of this archive is missing/, ["Open the page", "Try again"], { pageUrl: "https://files.example.com/downloads" }],
     ["some_future_code", /Couldn.t extract this/, ["Download normally"]],
   ];
   const wrong = [];
@@ -566,9 +638,72 @@ async function stubbedViews(browser) {
         /Error: internal/.test(copied) && /Host: files\.example\.com/.test(copied) && !/secret|private/.test(copied) && feedback,
       `Copy details has the versions, code and host, no path or query, and says "Copied" (${copied.replaceAll("\n", " / ")})`,
     );
+    // Report it: linkunzip.app/report with the report after "#", never the link's path or query.
+    await p.evaluate(() => (chrome.tabs.create = async (o) => (window.__opened = o.url)));
+    await clickButton(p, "Report it");
+    await p.waitForFunction(() => window.__opened, { timeout: 5000 });
+    const opened = await p.evaluate(() => window.__opened);
+    const sent = JSON.parse(decodeURIComponent(opened.split("#")[1] || "null"));
+    check(
+      opened.startsWith("https://linkunzip.app/report#") && sent?.code === "internal" && sent.site === "files.example.com" && /\d/.test(sent.v) && / on /.test(sent.browser) && !/secret|private|data\.zip/.test(opened),
+      `Report it opens linkunzip.app/report with the report after "#" and no link or name (${decodeURIComponent(opened).slice(0, 200)})`,
+    );
+    // Built from a real-looking bug: our own file:line places, sizes as powers of ten, quotes and
+    // links taken out of the error text.
+    const report = await p.evaluate(async () => {
+      const { reportData } = await import(chrome.runtime.getURL("popup-errors.js"));
+      const id = "abcdefghijklmnopabcdefghijklmnop";
+      const job = {
+        url: "https://files.example.com/private/holiday.zip?token=secret",
+        failedWhile: "extract",
+        report: { format: "zip", archive_size: 5_300_000_000, files: 4321, encrypted: 2, parts: 1, mode: "range" },
+        progress: { downloaded: 47, total_compressed: 100 },
+        trail: [["inspecting", 0], ["ready", 2], ["extracting", 9], ["error", 41]],
+        target: { key: "downloads" },
+        lastExtract: { connections: 4 },
+      };
+      const e = {
+        code: "internal",
+        message: 'TypeError: no "holiday/IMG_0001.jpg" at https://files.example.com/x?token=secret',
+        detail: `TypeError: x\n    at f (chrome-extension://${id}/engine/zip.js:120:15)\n    at chrome-extension://${id}/background.js:1004:7`,
+      };
+      return reportData(job, e, { version: "1.5.0", browser: "Chrome 143 on Windows 11" });
+    });
+    const reportText = JSON.stringify(report);
+    check(
+      !/secret|private|holiday|IMG_0001|5300000000|4321/.test(reportText) && report.size === 9 && report.files === 3 && report.progress === 40 &&
+        report.at.join() === "engine/zip.js:120,background.js:1004" && report.encrypted && report.saveTo === "downloads" && report.moves.length === 4,
+      `a bug report holds our code places and rough sizes, never the link, a file name or an exact size (${reportText.slice(0, 300)})`,
+    );
     await p.close();
   }
   check(wrong.length === 0, `each error code has its own view and actions${wrong.length ? `: ${wrong.join("; ")}` : ` (${errorCases.length} codes)`}`);
+
+  // A .tar.gz: Extract everything reads it once (stream, format tar.gz, one connection); Show
+  // the file list first asks for a scan; a pattern is needed before Extract matches.
+  const tarGz = (extra = {}) =>
+    failedJob("one_pass", { name: "data.tar.gz", url: "https://files.example.com/data.tar.gz", target: { key: "downloads", sub: "data" }, output: "Downloads > data", error: { info: { format: "tar.gz", size: 2 * 1024 ** 3, name: "data.tar" } }, ...extra });
+  p = await openStubbedPopup(browser, { session: session(tarGz()) });
+  await p.waitForSelector(".way-row");
+  const ways = await p.$$eval(".way-row b", (bs) => bs.map((b) => b.textContent));
+  await clickButton(p, "Extract");
+  await p.waitForFunction(() => window.__sent.some((m) => m.cmd === "extract"), { timeout: 5000 }).catch(() => {});
+  const all = await p.evaluate(() => window.__sent.find((m) => m.cmd === "extract"));
+  await p.close();
+  p = await openStubbedPopup(browser, { session: session(tarGz()) });
+  await p.waitForSelector(".way-row");
+  await p.click('input[value="pattern"]');
+  await clickButton(p, "Extract");
+  const needsPattern = await p.evaluate(() => !window.__sent.some((m) => m.cmd === "extract") && /Type a pattern first/.test(document.body.innerText));
+  await p.click('input[value="list"]');
+  await clickButton(p, "Show the list");
+  await p.waitForFunction(() => window.__sent.some((m) => m.cmd === "scan"), { timeout: 5000 }).catch(() => {});
+  const scanned = await p.evaluate(() => window.__sent.some((m) => m.cmd === "scan"));
+  await p.close();
+  check(
+    ways.length === 3 && all?.stream === true && all?.format === "tar.gz" && all?.connections === 1 && all?.include?.length === 0 && needsPattern && scanned,
+    `a .tar.gz offers three ways (${ways.join(" / ")}); Extract sends one pass (${JSON.stringify({ stream: all?.stream, format: all?.format, connections: all?.connections })}), a pattern is asked for, Show the list asks for a scan`,
+  );
 
   // A URL in the engine's detail text is cut down to its host.
   const leaky = failedJob("network", { error: { detail: "error sending request for url (https://files.example.com/private/data.zip?token=secret): timed out" } });
@@ -1043,9 +1178,19 @@ async function themes(browser, session) {
     ["stopped", session({ ...readyJob(), phase: "cancelled", lastExtract: {}, result: { output: "C:\\x", files_done: 7 } })],
     ["error-login", session(failedJob("needs_login"))],
     ["error-no-range", session(failedJob("no_range"))],
+    ["error-no-range-7z", session(failedJob("no_range", { name: "data.7z", url: "https://files.example.com/private/data.7z" }))],
     ["error-disk-full", session(failedJob("disk_full", { failedWhile: "extract", lastExtract: {}, error: { message: "LinkUnzip needs 2.1 GB on C: but only 1.2 GB is free." } }))],
     ["error-password", session(failedJob("password_needed", { failedWhile: "extract", lastExtract: {} }))],
     ["ready-password", session({ ...readyJob({ encrypted: 24, encryption: ["zipcrypto"] }), target: { key: "downloads", sub: "big" }, output: "Downloads > big" })],
+    // 1.5: a .tar.gz's three ways, a .gz, solid blocks, one zip out, the Done screen's checks.
+    ["one-pass-tar-gz", session(failedJob("one_pass", { name: "dataset-2026.tar.gz", url: "https://files.example.com/dataset-2026.tar.gz", error: { info: { format: "tar.gz", size: 2.1 * GB, name: "dataset-2026.tar" } } })), (p) => p.click('input[value="pattern"]')],
+    ["one-pass-gz", session(failedJob("one_pass", { name: "train.csv.gz", url: "https://files.example.com/train.csv.gz", error: { info: { format: "gz", size: 310 * 1024 ** 2, name: "train.csv" } } }))],
+    ["ready-blocks", { ...session({ ...readyJob({ format: "7z", blocks: [{ packed: 3.2 * GB, need: 1.1 * GB, files: 2, picked: 0.2 * GB }, { packed: 0.62 * GB, need: 0.58 * GB, files: 1, picked: 0.1 * GB }] }), name: "backup.7z" }), drafts: { "j-ready": { costOpen: true, asZip: true } } }],
+    ["done-checks", session({ ...readyJob({ format: "tar" }), phase: "done", lastExtract: {}, result: { type: "done", output: "C:\\Users\\me\\Downloads\\LinkUnzip\\big", files: 412, dirs: 3, extracted_bytes: 1.3 * GB, downloaded_bytes: 1.4 * GB, archive_size: 9.8 * GB, normal_needs: 11.1 * GB, elapsed_ms: 42000, retries: 0, requests: 31, zip_bytes_on_disk: 0, renamed: 3, renamed_sample: [["a:b.txt", "a_b.txt"]], stream: false, verified_files: 412, skipped_existing: 0, skipped_bytes: 0, index_bytes: 1024 ** 2, crc_checked: 0, size_checked: 412, programs: 5, program_types: ["exe", "bat"], left_out: 3, left_out_sample: ["bin/latest (a symbolic link)", "dev/null (a device file)"], output_zip_bytes: 1.25 * GB } })],
+    ["settings-catch", { jobs: {}, current: null, engineInfo: ENGINE_INFO, hostError: null }, async (p) => {
+      await p.click("#settings-btn");
+      await p.click("#set-catch");
+    }],
   ];
   const bad = [];
   let count = 0;
@@ -1101,7 +1246,7 @@ async function themes(browser, session) {
   fs.mkdirSync(langDir, { recursive: true });
   const langBad = [];
   let langCount = 0;
-  for (const lang of ["de", "es", "fr", "it", "ja", "pt_BR", "ro"]) {
+  for (const lang of ["de", "es", "fr", "it", "ja", "pt_BR", "ro", "ru", "uk"]) {
     for (const [name, state, prepare] of views) {
       const p = await openStubbedPopup(browser, { session: state, archive: name.startsWith("ready") ? ARCHIVE : null, local: { settings: { language: lang } } });
       lastPopup = p;
@@ -1134,7 +1279,7 @@ async function themes(browser, session) {
       await p.close();
     }
   }
-  check(langBad.length === 0, `${langCount} views in 7 languages: no sideways scrolling or cut-off buttons at 400 px${langBad.length ? `: ${langBad.join("; ")}` : ""} (screenshots in ${langDir})`);
+  check(langBad.length === 0, `${langCount} views in 9 languages: no sideways scrolling or cut-off buttons at 400 px${langBad.length ? `: ${langBad.join("; ")}` : ""} (screenshots in ${langDir})`);
 }
 
 async function dumpFailure() {

@@ -9,16 +9,21 @@
 // Everything in the file is untrusted. Text goes in as text, images through <img> (an SVG there
 // can't run scripts), PDFs through Chrome's own viewer, and HTML is shown as source, never run.
 //
+// A .parquet file shows its columns and first rows (parquet.js). A stored one is read in parts
+// with Range requests (its footer, then the first rows' pages); a compressed one is read whole,
+// up to PARQUET_WHOLE.
+//
 // viewer.html?job=<id>&grid=<folder>/ shows a folder's images as a grid of small thumbnails
 // instead. Each one downloads only its own file, is shrunk to a small WebP and the full picture
 // is let go, so a folder of thousands of photos fits in memory. Its tick boxes are the popup's
 // ticks for that zip (chrome.storage.session `drafts`), both ways.
 
 import { h } from "./dom.js";
-import { checkPassword, decryptorFor, entryBody, entryChunks, seekToData } from "./engine/entry.js";
-import { ByteReader, Source } from "./engine/source.js";
+import { checkEntryPassword, entryChunksOf, entryStream, seekableStart } from "./engine/read.js";
+import { Source } from "./engine/source.js";
 import { extensionOf, fileName, humanBytes, parentOf, safeName } from "./fmt.js";
 import { loadLanguage, t, tn, translatePage } from "./i18n.js";
+import { NotParquet, parquetCell, parquetPreview } from "./parquet.js";
 import { loadSettings } from "./settings.js";
 
 const TEXT_FIRST = 256 * 1024; // shown at first; Load more adds TEXT_MORE
@@ -31,6 +36,8 @@ const JSON_KEY_ROWS = 100;
 const CELL_CHARS = 500; // longer values are cut in a table cell
 const NPY_HEAD = 64 * 1024; // .npy: the header and the first values are in here
 const NPY_VALUES = 100;
+const PARQUET_ROWS = 200;
+const PARQUET_WHOLE = 256 << 20; // a compressed .parquet is read into memory up to this size
 // The image grid
 const THUMB = 160; // CSS pixels
 const THUMB_MAX = 5 << 20; // bigger images wait for a click on Load
@@ -47,6 +54,7 @@ const KINDS = {
   json: ["json"],
   jsonl: ["jsonl", "ndjson"],
   npy: ["npy"],
+  parquet: ["parquet"],
   text: [
     "txt", "md", "markdown", "log", "xml", "yaml", "yml", "ini", "cfg", "conf", "toml", "env",
     "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "rs", "c", "h", "cc", "cpp", "hpp", "cs", "java", "kt", "go", "rb", "php",
@@ -139,13 +147,8 @@ async function rasterSvg(blob, widthFor, type, quality) {
 }
 
 /** One file's bytes, from its local header on, as uncompressed chunks; `stats.downloaded` counts. */
-async function open(info, ctl, stats) {
-  const src = Source.from(info.source, ctl.signal);
-  const e = info.entry;
-  const resp = await src.openRange(e.offset, e.regionEnd - 1, ctl.signal);
-  const reader = new ByteReader(resp.body, e.offset, (n) => (stats.downloaded += n));
-  await seekToData(reader, e);
-  return { gen: entryChunks(reader, e, () => {}, 0, await decryptorFor(reader, e, info.password)), reader };
+function open(info, ctl, stats) {
+  return entryChunksOf(info, info.password, { signal: ctl.signal, onData: (n) => (stats.downloaded += n) });
 }
 
 function downloadedLine(stats, info, extra = "") {
@@ -154,18 +157,16 @@ function downloadedLine(stats, info, extra = "") {
 
 /** The whole file as a Blob of `type`, its size and CRC-32 checked on the way (entryBody). */
 async function readAll(info, ctl, stats, type) {
-  const src = Source.from(info.source, ctl.signal);
   const onData = (n) => (stats.downloaded += n);
-  const body = entryBody(src, info.entry, info.entry.regionEnd, info.password, { signal: ctl.signal, onData });
+  const body = entryStream(info, info.password, { signal: ctl.signal, onData });
   const blob = await new Response(body).blob();
   return blob.slice(0, blob.size, type);
 }
 
 /** The first `limit` bytes of the file, or all of it (then size and CRC-32 checked) when smaller. */
 async function readHead(info, ctl, stats, limit) {
-  const src = Source.from(info.source, ctl.signal);
   const onData = (n) => (stats.downloaded += n);
-  const body = entryBody(src, info.entry, info.entry.regionEnd, info.password, { limit, signal: ctl.signal, onData });
+  const body = entryStream(info, info.password, { limit, signal: ctl.signal, onData });
   return new Uint8Array(await new Response(body).arrayBuffer());
 }
 
@@ -507,6 +508,92 @@ async function showNpy(info, ctl, stats) {
   return true;
 }
 
+/**
+ * The file as hyparquet's AsyncBuffer: Range requests into the archive when the file is stored
+ * as it is (only what the preview needs is downloaded), else the whole file read into memory
+ * (size and CRC-32 checked). `start`: where the stored bytes begin (seekableStart), or null.
+ * `whole` says which.
+ */
+async function parquetFile(info, ctl, stats, start) {
+  if (start !== null) {
+    const src = Source.from(info.source, ctl.signal);
+    const onData = (n) => (stats.downloaded += n);
+    const cache = new Map();
+    const slice = (s, e = info.entry.usize) => {
+      const key = `${s}-${e}`;
+      if (!cache.has(key)) cache.set(key, e <= s ? Promise.resolve(new ArrayBuffer(0)) : src.getBytes(start + s, start + e - 1, onData).then((b) => b.slice().buffer));
+      return cache.get(key);
+    };
+    return { file: { byteLength: info.entry.usize, slice }, whole: false };
+  }
+  const blob = await readAll(info, ctl, stats, "application/octet-stream");
+  const buf = await blob.arrayBuffer();
+  return { file: { byteLength: buf.byteLength, slice: (s, e = buf.byteLength) => buf.slice(s, e) }, whole: true };
+}
+
+/** .parquet: its columns, row count and first PARQUET_ROWS rows; the columns only when its pages can't be read. */
+async function showParquet(info, ctl, stats) {
+  const start = await seekableStart(info, ctl.signal);
+  if (start === null && info.entry.usize > PARQUET_WHOLE) {
+    card(t("This file is {size}", { size: humanBytes(info.entry.usize) }), h("p", { class: "muted" }, t("A compressed Parquet file is read whole to preview it, and this one is too big for that. Extracting it is better.")));
+    setStats("");
+    return true;
+  }
+  const timer = setInterval(() => setStats(t("Loading: {done} of ~{size}", { done: humanBytes(stats.downloaded), size: humanBytes(info.entry.csize) })), 300);
+  let p, whole;
+  try {
+    const f = await parquetFile(info, ctl, stats, start);
+    whole = f.whole;
+    p = await parquetPreview(f.file, { rows: PARQUET_ROWS });
+  } catch (e) {
+    if (e instanceof NotParquet) return showDetails(info, t("This isn't a Parquet file"));
+    throw e;
+  } finally {
+    clearInterval(timer);
+  }
+  if (current?.ctl !== ctl) return true;
+  const head = `${tn("{count} row", "{count} rows", p.numRows)} · ${tn("{count} column", "{count} columns", p.columns.length)}`;
+  if (p.blocked) {
+    view.className = "";
+    view.replaceChildren(
+      h(
+        "div",
+        { class: "npy" },
+        h("p", {}, t("The rows are compressed with {codec}, which the preview can't read yet.", { codec: p.blocked })),
+        h("table", { class: "csv parquet-cols" }, h("thead", {}, h("tr", {}, h("th", {}, t("Column")), h("th", {}, t("Type")))), h("tbody", {}, ...p.columns.map((c) => h("tr", {}, h("td", {}, c.name), h("td", { class: "mono" }, c.type))))),
+      ),
+    );
+    setStats(`${head} · ${downloadedLine(stats, info)}`);
+    return true;
+  }
+  const names = p.columns.map((c) => c.name);
+  const table = h(
+    "table",
+    { class: "csv parquet" },
+    h("thead", {}, h("tr", {}, ...p.columns.map((c) => h("th", { title: `${c.name}: ${c.type}` }, c.name, h("span", { class: "type" }, c.type))))),
+    h(
+      "tbody",
+      {},
+      ...p.rows.map((r) =>
+        h(
+          "tr",
+          {},
+          ...names.map((n) => {
+            if (r[n] === null || r[n] === undefined) return h("td", { class: "null" }, "null");
+            const v = parquetCell(r[n]);
+            return h("td", { title: v }, v);
+          }),
+        ),
+      ),
+    ),
+  );
+  view.className = "";
+  view.replaceChildren(table);
+  const all = p.rows.length >= p.numRows;
+  setStats(`${head} · ${rowsLine(all, p.rows.length)} · ${whole ? `${t("Whole file, CRC-32 checked")} · ` : ""}${downloadedLine(stats, info)}`);
+  return true;
+}
+
 async function showBlob(info, ctl, stats, kind) {
   const limit = LIMITS[kind];
   if (info.entry.usize > limit && !current?.force) {
@@ -556,7 +643,7 @@ async function showBlob(info, ctl, stats, kind) {
  */
 async function showStreamed(info, kind) {
   const mine = current;
-  const r = await send("previewStream", { source: info.source, entry: info.entry, mime: MIME[extOf(path)] || "application/octet-stream", password: info.password });
+  const r = await send("previewStream", { format: info.format, source: info.source, entry: info.entry, mime: MIME[extOf(path)] || "application/octet-stream", password: info.password });
   if (!r?.ok) throw new Error(r?.error || "the preview couldn't start");
   // Moved on meanwhile: this address is nobody's.
   if (current !== mine) return send("previewDone", { token: r.token });
@@ -574,7 +661,7 @@ async function showStreamed(info, kind) {
     });
   }
   view.replaceChildren(el);
-  const seekable = info.entry.method === 0 && !info.encrypted;
+  const seekable = r.seekable;
   const how = seekable ? t("Streamed from the zip, seeking downloads only the part it needs") : t("Streamed from the zip, compressed in it, so it plays from its start");
   const update = async () => {
     const s = await send("previewStats", { token: r.token });
@@ -684,11 +771,12 @@ async function show(force = false) {
 async function render(r, ctl, stats) {
   const kind = kindOf(path);
   // The password is checked on this file's own header first (a streamed one fails quietly).
-  if (r.encrypted) await checkPassword(Source.from(r.source, ctl.signal), r.entry, r.password);
+  if (r.encrypted) await checkEntryPassword(r, r.password, ctl.signal);
   if (STREAMED.has(kind)) return showStreamed(r, kind);
   if (kind === "image") return showBlob(r, ctl, stats, kind);
   if (kind === "csv") return showText(r, ctl, stats, { csv: true });
   if (kind === "npy") return showNpy(r, ctl, stats);
+  if (kind === "parquet") return showParquet(r, ctl, stats);
   if (kind === "json" || kind === "jsonl") {
     if (!asText && (await (kind === "json" ? showJson : showJsonl)(r, ctl, stats))) return;
     if (!(await showText(r, ctl, stats))) return showDetails(r, t("This file isn't text"));

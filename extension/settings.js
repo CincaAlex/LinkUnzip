@@ -6,7 +6,8 @@ export const DEFAULT_SETTINGS = {
   connections: 4,
   loginWhenNeeded: true, // offer "Use my login on <host>" when a download needs the user's login
   loginEverywhere: false, // send the browser's cookies to every zip site without asking per site
-  catchDownloads: false, // intercept .zip downloads and offer to extract instead
+  catchDownloads: false, // intercept archive downloads and offer to extract instead
+  catchMinBytes: 0, // ...only those larger than this (0: any size)
   useHelper: false, // extract with the Windows helper, when it is installed and can do the job
   language: "auto", // "auto" follows the browser; or a code from i18n.js LANGUAGES
   theme: "system", // "system" follows Windows; "light" or "dark" is the user's choice

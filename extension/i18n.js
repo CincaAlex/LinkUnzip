@@ -19,6 +19,8 @@ export const LANGUAGES = {
   ja: "日本語",
   pt_BR: "Português (Brasil)",
   ro: "Română",
+  ru: "Русский",
+  uk: "Українська",
 };
 
 let lang = "en";

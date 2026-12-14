@@ -24,6 +24,10 @@ export function reviewUrl(ua) {
 // why, and only what the person sends from it reaches the project (docs/privacy.md).
 export const UNINSTALL_URL = "https://linkunzip.app/uninstalled";
 
+// "Report it" opens this page with the report after "#", which the browser keeps to itself: the
+// page shows the report and sends it only when the person clicks Send (docs/privacy.md).
+export const REPORT_URL = "https://linkunzip.app/report";
+
 /**
  * Counts one finished extraction. `rate` is what chrome.storage.local holds ({ good, asked }, or
  * nothing yet); returns what to store next and whether this job's Done screen asks.

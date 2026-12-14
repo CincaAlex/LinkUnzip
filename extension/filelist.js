@@ -397,7 +397,13 @@ export function fileList({ job, draft, features, api, onChange, save = () => {},
 
   // ---- ticking ------------------------------------------------------------------------------
 
+  // While "Select all" waits for the engine: the ticks made meanwhile, to apply again on top of
+  // its answer, which was worked out from the ticks before them. Only the latest call's answer counts.
+  let matchCall = 0;
+  let ticksSince = null;
+
   function tick(paths, ticked) {
+    ticksSince?.push([paths, ticked]);
     for (const p of paths) setTicked(marks, p, ticked);
     // A folder whose entries are now all ticked the same way says it with the folder itself.
     if (!st.results) for (const p of paths) settle(parentOf(p));
@@ -423,11 +429,16 @@ export function fileList({ job, draft, features, api, onChange, save = () => {},
   /** Select all / none in search results: every match, worked out by the engine. */
   async function tickAllMatches(ticked) {
     const q = st.results.query;
+    const call = ++matchCall;
+    const since = (ticksSince = []);
     const r = await api.tickMatches({ ...marks }, q, ticked);
+    if (call !== matchCall) return;
+    ticksSince = null;
     if (st.results?.query !== q) return;
     if (!r?.ok) return failed(r);
     for (const k of Object.keys(marks)) delete marks[k];
     Object.assign(marks, r.marks);
+    for (const [paths, on] of since) for (const p of paths) setTicked(marks, p, on);
     refreshTicks();
     changed();
   }

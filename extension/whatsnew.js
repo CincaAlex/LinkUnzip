@@ -16,6 +16,14 @@ import { t } from "./i18n.js";
 export const CHANGELOG_URL = "https://linkunzip.app/changelog";
 
 export const WHATS_NEW = {
+  "1.5.0": {
+    lines: [
+      () => [t("7z, RAR, tar and ISO"), t("open from a link like a zip, also in parts")],
+      () => [t("Save as one zip"), t("the picked files in one new zip")],
+      () => [t("Parquet preview"), t("columns and the first rows, without downloading the file")],
+    ],
+    dots: ["works"],
+  },
   "1.4.2": {
     lines: [() => [t("Works with"), t("the archives LinkUnzip opens, and the ones coming next")]],
     dots: ["works"],

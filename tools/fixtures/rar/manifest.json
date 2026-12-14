@@ -1,0 +1,120 @@
+{
+  "rar5": {
+    "bsdcat.exe": "a961532b3a196e0b2c0126ad6f35d511c9fdfeadacbe78a1b15dc221251ad9a2",
+    "empty.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "emptydir/": null,
+    "random.bin": "efce240df4849a87a7556ee80977dd18fbc9234abb76706798974d11fe134c14",
+    "table.bin": "d924beb23d4e1f2062125b552bbd11a8b3231886502be03d33237483323b0cc6",
+    "text.txt": "d74757b2fec07033d691fcd636e1e08d23df9ca9119df6a5e043cfac7ff25de4",
+    "zeros.bin": "07854d2fef297a06ba81685e660c332de36d5d18d546927d30daad6d7fda1541",
+    "ünïcødé/": null,
+    "ünïcødé/日本語 ファイル.txt": "37e12fc0df8169d7a203a02c7ff71c6963b39500c9a0ccbaa52eff64de7bb31f",
+    "Ελληνικά/": null,
+    "Ελληνικά/данные.txt": "d764346d0f127efa79cb509021457b5138a50dac36c19730ba1b0638302c0392"
+  },
+  "rar4": {
+    "test_read_format_rar.rar": {
+      "test.txt": "5a5f16e01faf8adf92eb4499a2d3e93010c4b41dbb7f698f4a8466d9f58e6dd2",
+      "testdir/": null,
+      "testdir/test.txt": "5a5f16e01faf8adf92eb4499a2d3e93010c4b41dbb7f698f4a8466d9f58e6dd2",
+      "testemptydir/": null
+    },
+    "test_read_format_rar3_lowdist_reset.rar": {
+      "lowdist-reset.bin": "353d5f7a0789034186922e5834f666f36fa1f98e18f53fb4140b336ba090a923"
+    },
+    "test_read_format_rar4_encrypted.rar": {
+      "a.txt": "02dc86d8b326a1cd07526f75b66bb7207c43376b21d9ac2c20bfedf510898861",
+      "b.txt": "7ff61dd11ab812fc7f28f4f3b2e2ddf482148942a10ee079ac19295076ff741e",
+      "c.txt": "0b8a3f12dc4e493b99fb5e0699c96006b51b05c0461c2e048f25d86a50a58eb8",
+      "d.txt": "7e57320eb71e376207695ee851ed2f339cb2000fa3359a19de4c494b472699e1"
+    },
+    "test_read_format_rar4_encrypted_filenames.rar": {
+      "a.txt": "02dc86d8b326a1cd07526f75b66bb7207c43376b21d9ac2c20bfedf510898861",
+      "b.txt": "7ff61dd11ab812fc7f28f4f3b2e2ddf482148942a10ee079ac19295076ff741e",
+      "c.txt": "0b8a3f12dc4e493b99fb5e0699c96006b51b05c0461c2e048f25d86a50a58eb8",
+      "d.txt": "7e57320eb71e376207695ee851ed2f339cb2000fa3359a19de4c494b472699e1"
+    },
+    "test_read_format_rar4_solid_encrypted.rar": {
+      "a.txt": "02dc86d8b326a1cd07526f75b66bb7207c43376b21d9ac2c20bfedf510898861",
+      "b.txt": "7ff61dd11ab812fc7f28f4f3b2e2ddf482148942a10ee079ac19295076ff741e",
+      "c.txt": "0b8a3f12dc4e493b99fb5e0699c96006b51b05c0461c2e048f25d86a50a58eb8",
+      "d.txt": "7e57320eb71e376207695ee851ed2f339cb2000fa3359a19de4c494b472699e1"
+    },
+    "test_read_format_rar4_solid_encrypted_filenames.rar": {
+      "a.txt": "02dc86d8b326a1cd07526f75b66bb7207c43376b21d9ac2c20bfedf510898861",
+      "b.txt": "7ff61dd11ab812fc7f28f4f3b2e2ddf482148942a10ee079ac19295076ff741e",
+      "c.txt": "0b8a3f12dc4e493b99fb5e0699c96006b51b05c0461c2e048f25d86a50a58eb8",
+      "d.txt": "7e57320eb71e376207695ee851ed2f339cb2000fa3359a19de4c494b472699e1"
+    },
+    "test_read_format_rar_compress_best.rar": {
+      "LibarchiveAddingTest.html": "ee16390e87152d7dec632ae2b37566da6135966e46b5166e6f40a1c827fa61ad",
+      "testdir/": null,
+      "testdir/LibarchiveAddingTest.html": "ee16390e87152d7dec632ae2b37566da6135966e46b5166e6f40a1c827fa61ad",
+      "testdir/test.txt": "5a5f16e01faf8adf92eb4499a2d3e93010c4b41dbb7f698f4a8466d9f58e6dd2",
+      "testemptydir/": null
+    },
+    "test_read_format_rar_compress_normal.rar": {
+      "LibarchiveAddingTest.html": "ee16390e87152d7dec632ae2b37566da6135966e46b5166e6f40a1c827fa61ad",
+      "testdir/": null,
+      "testdir/LibarchiveAddingTest.html": "ee16390e87152d7dec632ae2b37566da6135966e46b5166e6f40a1c827fa61ad",
+      "testdir/test.txt": "5a5f16e01faf8adf92eb4499a2d3e93010c4b41dbb7f698f4a8466d9f58e6dd2",
+      "testemptydir/": null
+    },
+    "test_read_format_rar_encryption_data.rar": {
+      "bar.txt": "7113d093a90b4a5cbac15a3bc8e85efbac50556c2a1f58f70a283cb2c373f1d5",
+      "foo.txt": "325d7b459b439684cad8825cbf2e488de15518103de09c56a42d6b1875081ee7"
+    },
+    "test_read_format_rar_encryption_header.rar": {
+      "bar.txt": "7113d093a90b4a5cbac15a3bc8e85efbac50556c2a1f58f70a283cb2c373f1d5",
+      "foo.txt": "325d7b459b439684cad8825cbf2e488de15518103de09c56a42d6b1875081ee7"
+    },
+    "test_read_format_rar_encryption_partially.rar": {
+      "bar.txt": "7113d093a90b4a5cbac15a3bc8e85efbac50556c2a1f58f70a283cb2c373f1d5",
+      "foo.txt": "325d7b459b439684cad8825cbf2e488de15518103de09c56a42d6b1875081ee7"
+    },
+    "test_read_format_rar_filter.rar": {
+      "bsdcat.exe": "a961532b3a196e0b2c0126ad6f35d511c9fdfeadacbe78a1b15dc221251ad9a2"
+    },
+    "test_read_format_rar_multi_lzss_blocks.rar": {
+      "multi_lzss_blocks_test.txt": "49a84a381599f749f93beaf486f3d661883d45659d9f46bfde9d34f72644f208"
+    },
+    "test_read_format_rar_multivolume.part0001.rar": {
+      "LibarchiveAddingTest.html": "ee16390e87152d7dec632ae2b37566da6135966e46b5166e6f40a1c827fa61ad",
+      "ppmd_lzss_conversion_test.txt": "a0b8a5130c56577e61620f3f51ae29478a4c5251f1ed575cec73455fc9b485ea",
+      "testdir/": null,
+      "testdir/LibarchiveAddingTest.html": "ee16390e87152d7dec632ae2b37566da6135966e46b5166e6f40a1c827fa61ad",
+      "testdir/test.txt": "5a5f16e01faf8adf92eb4499a2d3e93010c4b41dbb7f698f4a8466d9f58e6dd2",
+      "testemptydir/": null
+    },
+    "test_read_format_rar_noeof.rar": {
+      "test.txt": "5a5f16e01faf8adf92eb4499a2d3e93010c4b41dbb7f698f4a8466d9f58e6dd2"
+    },
+    "test_read_format_rar_ppmd_lzss_conversion.rar": {
+      "ppmd_lzss_conversion_test.txt": "a0b8a5130c56577e61620f3f51ae29478a4c5251f1ed575cec73455fc9b485ea"
+    },
+    "test_read_format_rar_sfx.exe": {
+      "test.txt": "2d45c5f87d1b6cef59a1d67a0ddeea9c75a7df81e5b64d30ecff39199b411bd9",
+      "testdir/": null,
+      "testdir/test.txt": "2d45c5f87d1b6cef59a1d67a0ddeea9c75a7df81e5b64d30ecff39199b411bd9",
+      "testemptydir/": null,
+      "testshortcut.lnk": "08b633f146f22534956b11bbc92e85f3f975e2820ecb892f958db5ae7bd7cf1f"
+    },
+    "test_read_format_rar_subblock.rar": {
+      "test.txt": "5a5f16e01faf8adf92eb4499a2d3e93010c4b41dbb7f698f4a8466d9f58e6dd2"
+    },
+    "test_read_format_rar_unicode.rar": {
+      "abcdefghijklmnopqrspâåpé¦pâê.txt": "84674f2bcd7325f909505e1532c6a07fdd33d441168618f5aa24f8346f6bec6e",
+      "表だよ/": null,
+      "表だよ/新しいフォルダ/": null,
+      "表だよ/新しいフォルダ/新規テキスト ドキュメント.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "表だよ/漢字長いファイル名long-filename-in-漢字.txt": "7faabe854be71defacd1fd3b0403f2c54f446dd60a46db60b7d823cf988a6deb"
+    },
+    "test_read_format_rar_windows.rar": {
+      "test.txt": "2d45c5f87d1b6cef59a1d67a0ddeea9c75a7df81e5b64d30ecff39199b411bd9",
+      "testdir/": null,
+      "testdir/test.txt": "2d45c5f87d1b6cef59a1d67a0ddeea9c75a7df81e5b64d30ecff39199b411bd9",
+      "testemptydir/": null,
+      "testshortcut.lnk": "08b633f146f22534956b11bbc92e85f3f975e2820ecb892f958db5ae7bd7cf1f"
+    }
+  }
+}

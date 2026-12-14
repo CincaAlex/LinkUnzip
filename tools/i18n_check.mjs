@@ -11,9 +11,9 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const EXT = path.resolve(here, "..", "extension");
-const LANGS = ["de", "es", "fr", "it", "ja", "pt_BR", "ro"];
+const LANGS = ["de", "es", "fr", "it", "ja", "pt_BR", "ro", "ru", "uk"];
 // The plural forms each language needs (Intl.PluralRules categories for counts people see).
-const FORMS = { de: ["one", "other"], es: ["one", "many", "other"], fr: ["one", "many", "other"], it: ["one", "many", "other"], ja: ["other"], pt_BR: ["one", "many", "other"], ro: ["one", "few", "other"] };
+const FORMS = { de: ["one", "other"], es: ["one", "many", "other"], fr: ["one", "many", "other"], it: ["one", "many", "other"], ja: ["other"], pt_BR: ["one", "many", "other"], ro: ["one", "few", "other"], ru: ["one", "few", "many", "other"], uk: ["one", "few", "many", "other"] };
 
 const STR = String.raw`"(?:[^"\\]|\\.)*"`;
 const unquote = (s) => JSON.parse(s);

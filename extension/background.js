@@ -1,7 +1,7 @@
 // LinkUnzip background worker.
 //
 // It keeps the state of every job in chrome.storage.session so the popup can redraw it at any
-// time, reacts to the right-click menu and (optionally) to .zip downloads, and hands the work to
+// time, reacts to the right-click menu and (optionally) to archive downloads, and hands the work to
 // an engine:
 //
 // * the browser engine (engine/, run by offscreen.html, a hidden page that keeps working when the
@@ -27,6 +27,7 @@ import { engineFor } from "./route.js";
 import { rememberZip } from "./recent.js";
 import { decodeSelection } from "./selection.js";
 import { loadSettings, migrate } from "./settings.js";
+import { isArchiveName, isArchiveUrl } from "./names.js";
 import { indexCache, savedCount } from "./store.js";
 import { whatsNewState } from "./whatsnew.js";
 
@@ -67,6 +68,7 @@ async function restore() {
   const { jobs: saved = {}, hostInfo: savedInfo = null, current = null } = await chrome.storage.session.get(["jobs", "hostInfo", "current"]);
   currentId = current;
   const restartedAt = Date.now();
+  const cutOff = [];
   for (const [id, job] of Object.entries(saved)) {
     // The helper's process ends with this worker, so its jobs are lost. The browser engine's
     // page outlives the worker and reconnects with the job still running: give it a moment.
@@ -74,10 +76,17 @@ async function restore() {
       job.failedWhile = job.phase === "extracting" ? "extract" : "inspect";
       job.phase = "error";
       job.error = { code: "host", message: t("LinkUnzip was interrupted.") };
+      cutOff.push(job);
     }
     jobs.set(id, job);
   }
   hostInfo = savedInfo;
+  // Saved at once, so a second restart soon after doesn't count them again; and said like any
+  // other failure, which also replaces the last percentage on the badge.
+  if (cutOff.length) {
+    persist();
+    for (const job of cutOff) notifyFailed(job);
+  }
   // Engine jobs that were running before the restart and haven't been heard of since really were
   // lost. (Jobs started after the restart can be quiet for longer: reading a big index sends
   // nothing until it's done.)
@@ -119,7 +128,23 @@ async function writeJobs() {
   persistTimer = null;
   writeQueued = false;
   prune();
+  for (const job of jobs.values()) noteMove(job);
   await chrome.storage.session.set({ jobs: Object.fromEntries(jobs), hostInfo, hostError, engineInfo }).catch(() => {});
+}
+
+/**
+ * The job's last phases, each with the seconds since it was created, for a bug report
+ * (reportData in popup-errors.js). Every phase change is written here, so this sees them all.
+ * "done" can only follow "extracting": anything else means a late reply moved a job it no longer
+ * belonged to, kept in `never` (the e2e tests fail on it).
+ */
+function noteMove(job) {
+  const trail = (job.trail ||= []);
+  const last = trail.at(-1)?.[0];
+  if (last === job.phase) return;
+  if (job.phase === "done" && last && last !== "extracting") job.never = `${last}>done`;
+  trail.push([job.phase, Math.round((Date.now() - (job.createdAt || Date.now())) / 1000)]);
+  if (trail.length > 12) trail.shift();
 }
 
 // Finished jobs stay until closed, but not forever: the newest KEEP_JOBS that aren't running, none
@@ -174,6 +199,8 @@ chrome.runtime.onConnect.addListener((p) => {
     const error = { code: "host", message: t("LinkUnzip's engine stopped (the browser closed it). Try again.") };
     for (const job of jobs.values()) if (running(job) && job.via !== "helper") fail(job, error);
     for (const w of [...waiters]) if (w.via === "engine") w.finish({ type: "error", ...error });
+    // A job saving into Downloads may have just ended this way: Chrome's download bubble comes back.
+    syncDownloadUi();
     persist();
   });
   p.postMessage({ type: "hello" });
@@ -397,10 +424,11 @@ async function askAboutJob(job, message, accepts) {
   let reply = await ask(message, match);
   if (reply.type === "error" && reply.code === "unknown_job") {
     const again = await ask(
-      { type: "inspect", id: job.id, url: job.url, inner: job.inner, credentials: await credentialsFor(job) },
+      { type: job.scanned ? "scan" : "inspect", id: job.id, ...where(job), password: passwords.get(job.id) ?? null, credentials: await credentialsFor(job) },
       // Another question's unknown_job is that question's own to answer.
       (m) => m.id === job.id && (m.type === "inspected" || (m.type === "error" && m.code !== "unknown_job")),
-      120_000,
+      // A scanned .tar.gz is read again from its first byte: that takes as long as it takes.
+      job.scanned ? 0 : 120_000,
     );
     if (again.type !== "inspected") return again;
     reply = await ask(message, match);
@@ -439,7 +467,7 @@ function onReply(msg) {
   switch (msg.type) {
     case "index_progress":
       if (job.phase !== "inspecting") return;
-      job.indexProgress = { received: msg.received, total: msg.total };
+      job.indexProgress = { received: msg.received, total: msg.total, ...(msg.files != null ? { files: msg.files } : {}) };
       return persist(false);
     case "inspected":
       job.phase = "ready";
@@ -473,7 +501,7 @@ function onReply(msg) {
       clearBadge();
       break;
     case "error":
-      fail(job, { code: msg.code || "failed", message: msg.message, detail: msg.detail, http_status: msg.http_status, host: msg.host });
+      fail(job, { code: msg.code || "failed", message: msg.message, detail: msg.detail, http_status: msg.http_status, host: msg.host, ...(msg.info ? { info: msg.info } : {}) });
       // A link that redirects to another site fails like a network error when LinkUnzip may only
       // read the first site: the popup then also offers access to every site.
       if ((msg.code === "network" || msg.code === "redirect_access") && job.via !== "helper") {
@@ -533,7 +561,7 @@ async function countEarlier(job) {
 }
 
 /**
- * A .zip download LinkUnzip caught was paused, not cancelled (a link may only work once). Once
+ * An archive download LinkUnzip caught was paused, not cancelled (a link may only work once). Once
  * the files are out, it goes; a download that had already finished stays where it is.
  */
 async function dropCaughtDownload(job) {
@@ -841,15 +869,30 @@ async function defaultTarget(name) {
   return { target: { key: "downloads", sub }, output: folderLabel(t("Downloads"), sub) };
 }
 
+/**
+ * A job that isn't running and still targets the helper, which no longer extracts it (turned
+ * off, gone, won't start): it goes where every job goes again, and so do Resume and Try again
+ * (lastExtract). What the helper already wrote is not carried over: the files start again there.
+ */
+async function leaveHelper(job) {
+  if (running(job)) return;
+  if (job.target?.key === "helper") {
+    Object.assign(job, await defaultTarget(job.name));
+    job.ownTarget = false;
+  }
+  if (job.lastExtract?.target?.key === "helper") Object.assign(job.lastExtract, { target: job.target, output: job.output });
+}
+
 /** Start looking at a URL: creates the job and asks the engine to read the zip's index. */
-async function startInspect({ url, pageUrl = "", shared = null, caught = null }, fromShare = false) {
+async function startInspect({ url, pageUrl = "", shared = null, caught = null, parts = null, split = null, name: given = "" }, fromShare = false) {
   await ready;
   const id = `j${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-  const name = fileNameFromUrl(url);
+  // An archive in several files is named without its part number (backup.7z, not .7z.001).
+  const name = given || fileNameFromUrl(url);
   // `shared`: ticks from a share link, set once the index is read (applyShared). `fromShare`:
   // the link came from a share link (fromSite), so the login waits for the user (credentialsFor).
   // `caught`: the browser's own download of it, paused (downloads.onCreated).
-  const job = { id, url, pageUrl, name, phase: "inspecting", createdAt: Date.now(), ...(shared ? { shared } : {}), ...(fromShare ? { fromShare } : {}), ...(caught ? { caught } : {}), ...(await defaultTarget(name)) };
+  const job = { id, url, pageUrl, name, phase: "inspecting", createdAt: Date.now(), ...(shared ? { shared } : {}), ...(fromShare ? { fromShare } : {}), ...(caught ? { caught } : {}), ...(parts?.length > 1 ? { parts, split } : {}), ...(await defaultTarget(name)) };
   jobs.set(id, job);
   await setCurrent(id);
 
@@ -865,6 +908,25 @@ async function startInspect({ url, pageUrl = "", shared = null, caught = null },
   return job;
 }
 
+/** The archive a request is about: its link, the parts the page listed, the zip inside it. */
+const where = (job) => ({ url: job.url, inner: job.inner, ...(job.parts ? { parts: job.parts, split: job.split } : {}) });
+
+/**
+ * "Show the file list first" for a .tar.gz: read it once from its first byte into a list. The
+ * job then works like any other, and extracting from it reads from the start again.
+ */
+async function scanJob({ id }) {
+  await ready;
+  const job = jobs.get(id);
+  if (!job) return { ok: false, error: t("That zip is no longer open in LinkUnzip.") };
+  // A second click while the first read goes: one read per job.
+  if (running(job)) return { ok: true };
+  job.scanned = true;
+  job.indexProgress = null;
+  await sendInspect(job);
+  return { ok: true };
+}
+
 /** Ask the engine to read the index of an existing job (first time, or again after a failure). */
 async function sendInspect(job) {
   job.phase = "inspecting";
@@ -878,7 +940,7 @@ async function sendInspect(job) {
     return;
   }
   const credentials = await credentialsFor(job);
-  if (!(await toEngine({ type: "inspect", id: job.id, url: job.url, inner: job.inner, credentials }))) {
+  if (!(await toEngine({ type: job.scanned ? "scan" : "inspect", id: job.id, ...where(job), password: passwords.get(job.id) ?? null, credentials }))) {
     fail(job, { code: "host", message: t("LinkUnzip's engine didn't start.") }, true);
   }
   persist();
@@ -905,7 +967,7 @@ async function openInner({ id, path }) {
   return { ok: true, id: child.id };
 }
 
-async function startExtract({ id, output, target, include = [], select, connections, force = false, stream = false, resume, password }) {
+async function startExtract({ id, output, target, include = [], select, connections, force = false, stream = false, resume, password, format, asZip }) {
   await ready;
   const job = jobs.get(id);
   if (!job) return { ok: false, error: t("That zip is no longer open in LinkUnzip.") };
@@ -914,7 +976,7 @@ async function startExtract({ id, output, target, include = [], select, connecti
   if (running(job)) return { ok: true };
   // Never stored with the job: the password stays in this worker's memory.
   if (password) passwords.set(id, password);
-  job.lastExtract = { id, output, target, include, select, connections, force, stream };
+  job.lastExtract = { id, output, target, include, select, connections, force, stream, format, asZip };
   job.startedAt = Date.now();
   job.stream = stream;
   job.progress = null;
@@ -929,14 +991,16 @@ async function startExtract({ id, output, target, include = [], select, connecti
   const ok = await toEngine({
     type: "extract",
     id: `${id}:x`,
-    url: job.url,
-    inner: job.inner,
+    ...where(job),
     target: { ...target, language: currentLanguage() },
     include: include.filter(Boolean),
     select,
     resume,
-    // Servers without Range support, and compressed zips inside zips: read in one pass.
+    // Servers without Range support, compressed zips inside zips, .tar.gz and .gz: one pass.
     stream,
+    ...(format ? { format } : {}),
+    // "Save as one zip": the picked files go into one new zip in the folder.
+    ...(asZip ? { asZip } : {}),
     password: passwords.get(id) ?? null,
     jobs: stream ? 1 : connections || settings.connections,
     force,
@@ -957,8 +1021,11 @@ async function startWithHelper(job, { target, include, select, connections, forc
   if (running(job)) return { ok: true };
   const route = engineFor(job, settings, helper);
   if (route.via !== "helper") {
-    job.phase = job.report ? "ready" : job.phase;
+    // The popup sends the next Start to the job's usual place, extracted in the browser.
+    await leaveHelper(job);
     persist();
+    // No reason when the helper was turned off after the popup was drawn: it redraws with the folder.
+    if (!route.why) return { ok: false, error: t("Choose a folder to extract into.") };
     return { ok: false, error: t("The Windows helper can't extract this one: {reason}. Turn it off in Settings to extract in the browser.", { reason: t(route.why, route.vars) }) };
   }
   const path = joinPath(helper.downloads_dir, target.sub || folderNameFor(job.name));
@@ -1098,15 +1165,18 @@ const commands = {
     return { ok: true, id: job.id };
   },
   extract: startExtract,
+  scan: scanJob,
   // Where every job goes changed in Settings: jobs not started yet follow it, unless the user
   // chose a place for that one job.
   async folderChanged({ id } = {}) {
     await ready;
+    const { useHelper } = await getSettings();
     for (const job of jobs.values()) {
-      if (job.phase === "ready" || job.phase === "error" || job.phase === "inspecting") {
-        if (job.ownTarget) continue;
+      if ((job.phase === "ready" || job.phase === "error" || job.phase === "inspecting") && !job.ownTarget) {
         Object.assign(job, await defaultTarget(job.name));
       }
+      // The helper was turned off: its jobs (stopped, failed or done) go back too.
+      if (!useHelper) await leaveHelper(job);
     }
     persist();
     const job = id ? jobs.get(id) : null;
@@ -1181,8 +1251,8 @@ const commands = {
     return { ok: true, ...r.reply, name: r.job.name, password: r.reply.encrypted ? passwords.get(id) ?? null : null };
   },
   // The viewer's video, audio and PDF: an address this worker answers from the zip (preview.js).
-  async previewStream({ source, entry, mime, password }) {
-    return { ok: true, ...(await registerPreview({ source, entry, mime, password })) };
+  async previewStream({ format, source, entry, mime, password }) {
+    return { ok: true, ...(await registerPreview({ format, source, entry, mime, password })) };
   },
   async previewStats({ token }) {
     return { ok: true, ...previewStats(token) };
@@ -1214,7 +1284,7 @@ const commands = {
     await indexCache.clear().catch(() => {});
     return { ok: true };
   },
-  // A caught .zip download: let Chrome carry on with it after all, and put the job away.
+  // A caught archive download: let Chrome carry on with it after all, and put the job away.
   async continueDownload({ id }) {
     await ready;
     const job = jobs.get(id);
@@ -1288,6 +1358,8 @@ const commands = {
     await ready;
     const job = jobs.get(id);
     if (!job) return { ok: false, error: t("That zip is no longer open in LinkUnzip.") };
+    // A second click while the first try still runs.
+    if (running(job)) return { ok: true };
     return retry(job);
   },
   // A stopped or failed extraction, again with the same link, folder, selection and filter: the
@@ -1323,6 +1395,7 @@ const commands = {
     await ready;
     const job = jobs.get(id);
     if (!job) return { ok: false };
+    if (running(job)) return { ok: true };
     const { loginSites = [] } = await chrome.storage.local.get("loginSites");
     const origin = originOf(job.url);
     if (origin && !loginSites.includes(origin)) await chrome.storage.local.set({ loginSites: [...loginSites, origin] });
@@ -1335,7 +1408,16 @@ const commands = {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const handler = commands[message?.cmd];
   if (!handler) return false;
-  handler(message, sender).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e) }));
+  handler(message, sender).then(sendResponse, (e) => {
+    // No command throws on purpose: this is a bug, and the job it was about shows "LinkUnzip hit
+    // a bug" with Report it (a running job is left to finish).
+    const job = jobs.get(message.id);
+    if (job && !running(job)) {
+      fail(job, { code: "internal", message: String(e), detail: e?.stack || String(e) }, true);
+      persist();
+    }
+    sendResponse({ ok: false, error: String(e) });
+  });
   return true;
 });
 
@@ -1377,16 +1459,32 @@ async function readBypass() {
   return Object.fromEntries(Object.entries(bypass).filter(([, expiry]) => expiry > now));
 }
 
-function looksLikeZip(item) {
+const ARCHIVE_TYPES = new Set([
+  "application/zip",
+  "application/x-zip-compressed",
+  "application/x-7z-compressed",
+  "application/vnd.rar",
+  "application/x-rar-compressed",
+  "application/x-tar",
+  "application/gzip",
+  "application/x-gzip",
+  "application/x-iso9660-image",
+]);
+
+function looksLikeArchive(item) {
   const mime = (item.mime || "").toLowerCase();
-  return mime === "application/zip" || mime === "application/x-zip-compressed" || /\.zip($|[?#])/i.test(item.url) || /\.zip$/i.test(item.filename || "");
+  return ARCHIVE_TYPES.has(mime) || isArchiveUrl(item.url) || isArchiveName(item.filename || "");
 }
 
 chrome.downloads.onCreated.addListener(async (item) => {
   const settings = await getSettings();
   if (!settings.catchDownloads || item.byExtensionId) return;
-  if (!/^https?:\/\//i.test(item.url) || !looksLikeZip(item)) return;
+  if (!/^https?:\/\//i.test(item.url) || !looksLikeArchive(item)) return;
   if ((await readBypass())[item.url]) return;
+  // Settings > Only when larger than: smaller downloads go on as usual. A size the server didn't
+  // send yet is unknown, and then it is caught.
+  const size = item.totalBytes > 0 ? item.totalBytes : item.fileSize > 0 ? item.fileSize : 0;
+  if (settings.catchMinBytes > 0 && size > 0 && size < settings.catchMinBytes) return;
 
   // Pause the browser's own download rather than cancel it: some links only work once, and the
   // popup offers to continue it. It is cancelled once LinkUnzip extracted the files.

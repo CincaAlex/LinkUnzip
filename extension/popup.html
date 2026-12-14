@@ -109,10 +109,22 @@
         <label class="check">
           <input id="set-catch" type="checkbox" />
           <span>
-            <span data-i18n>Catch .zip downloads</span>
-            <small data-i18n>Stops {browser} from saving a .zip and shows what LinkUnzip would do instead.</small>
+            <span data-i18n>Catch archive downloads</span>
+            <small data-i18n>Stops {browser} from saving an archive and shows what LinkUnzip would do instead.</small>
           </span>
         </label>
+        <div class="catch-min" id="set-catch-min-field">
+          <label class="field inline lang">
+            <span data-i18n>Only when larger than</span>
+            <select id="set-catch-min">
+              <option value="0" data-i18n>any size</option>
+              <option value="10485760"></option>
+              <option value="104857600"></option>
+              <option value="1073741824"></option>
+            </select>
+          </label>
+          <p class="muted small" data-i18n>Smaller downloads go to {browser} as usual.</p>
+        </div>
         <label class="check">
           <input id="set-recent" type="checkbox" />
           <span>

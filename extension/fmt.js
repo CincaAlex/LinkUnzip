@@ -68,7 +68,11 @@ const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
 /** A folder name for the extracted files that Windows accepts: `Blender4.2.zip` -> `Blender4.2`. */
 export function folderNameFor(fileName) {
-  let name = fileName.replace(/\.zip$/i, "");
+  // x.zip, x.tar.gz, x.7z.001, x.part1.rar, x.z01: the folder is x.
+  let name = fileName
+    .replace(/\.(?:\d{3,}|z\d{2,}|r\d{2,})$/i, "")
+    .replace(/\.part\d+(?=\.rar$)/i, "")
+    .replace(/\.(?:zip|7z|rar|tar\.gz|tgz|tar|iso|gz)$/i, "");
   name = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/, "").trim();
   if (!name) name = "extracted";
   if (RESERVED.test(name.split(".")[0])) name = `_${name}`;

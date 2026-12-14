@@ -24,6 +24,7 @@ import { crc32 } from "../extension/engine/crc32.js";
 import { downloadsName, downloadsSink } from "../extension/engine/dl-sink.js";
 import { decryptorFor, entryChunks, seekToData } from "../extension/engine/entry.js";
 import { createEngine } from "../extension/engine/engine.js";
+import { entryChunksOf, entryStream } from "../extension/engine/read.js";
 import { Filter } from "../extension/engine/plan.js";
 import { ByteReader, Source } from "../extension/engine/source.js";
 import { Tree } from "../extension/engine/tree.js";
@@ -33,6 +34,8 @@ import { bytesOf, makeZip, sha256 as sha256Of } from "./test_zips.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.resolve(process.argv[2] || "test-data");
+// Where tools/make_{7z,tar,iso}_fixtures.py put their archives: %LOCALAPPDATA%\zipstream-test.
+const FIXTURES = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "zipstream-test");
 const ONLY = (process.argv.find((a) => a.startsWith("--only=")) || "").slice(7).split(",").filter(Boolean);
 const wanted = (group) => !ONLY.length || ONLY.includes(group);
 // ENGINE_TEST_PORT moves it off 8190 when a manual test server already runs there.
@@ -63,9 +66,15 @@ function nodeSink(root, folder = null) {
       fs.mkdirSync(path.dirname(final), { recursive: true });
       const temp = `${final}.crswap`;
       const fd = fs.openSync(temp, "w");
+      let at = 0;
       return {
         async write(chunk) {
-          fs.writeSync(fd, chunk);
+          fs.writeSync(fd, chunk, 0, chunk.length, at);
+          at += chunk.length;
+        },
+        async truncate(n) {
+          fs.ftruncateSync(fd, n);
+          at = n;
         },
         async close() {
           fs.closeSync(fd);
@@ -249,6 +258,26 @@ function run(request, until, target = null, { indexCache = null } = {}) {
     });
     engine.handle({ ...request, target: target ?? request.target });
   });
+}
+
+/** One engine for several requests in a row (a scan, then an extraction that uses its list). */
+function session() {
+  let waiting = null;
+  const engine = createEngine({
+    post: (m) => {
+      if (waiting && waiting.until(m)) {
+        const w = waiting;
+        waiting = null;
+        w.resolve({ last: m });
+      }
+    },
+    openSink: async (t) => nodeSink(t),
+  });
+  return (request, until, target = null) =>
+    new Promise((resolve) => {
+      waiting = { until, resolve };
+      engine.handle({ ...request, target: target ?? request.target });
+    });
 }
 
 /** A store.js stand-in kept in memory: the record of what a run into Downloads saved. */
@@ -715,6 +744,19 @@ async function checkStream() {
       }
     }
 
+    // 7z, RAR, ISO and archives in parts have no one-pass reader: no_range, never the zip reader.
+    for (const name of ["a.7z", "a.rar", "a.iso", "a.part1.rar", "a.7z.001"]) {
+      s.put(name, fs.readFileSync(path.join(DATA, "small.zip")));
+      const out = tempDir(`stream-np-${name.replace(/\W/g, "")}`);
+      const r = await streamInto(s.url(name), out);
+      check(r.last.code === "no_range" && fs.readdirSync(out).length === 0, `stream: ${name} on a server without Range answers no_range and writes nothing (${r.last.type} ${r.last.code})`);
+    }
+    {
+      // A zip on the same server is still read in one pass.
+      const r = await streamInto(s.url("small.zip"), tempDir("stream-np-zip"));
+      check(r.last.type === "done", `stream: a .zip on the same server still extracts in one pass (${r.last.type})`);
+    }
+
     // Data descriptors of every kind, and stored data that holds the descriptor's signature.
     const tricky = Buffer.concat([bytesOf(9, 100_000), Buffer.from("PK\x07\x08"), bytesOf(10, 100_000), Buffer.from("PK\x07\x08\x00\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00")]);
     const files = { "desc/stored.bin": tricky, "desc/deflate.txt": Buffer.from("streamed text\n".repeat(50_000)), "plain/a.csv": Buffer.from("a,b\n1,2\n".repeat(1000)), "plain/stored.bin": bytesOf(11, 70_000), "empty.txt": Buffer.alloc(0) };
@@ -1103,6 +1145,433 @@ async function verifyKind(kind, connections = 4) {
   return out;
 }
 
+/**
+ * Archives in several files (tools/make_test_archives.py parts): a zip cut into pieces and a
+ * split zip, opened from any of their parts, extracted and checked by SHA-256; a missing part
+ * is named.
+ */
+async function checkParts() {
+  const dir = path.join(DATA, "parts");
+  if (!fs.existsSync(dir)) {
+    check(false, "parts: test archives missing (python tools/make_test_archives.py parts --out <data>)");
+    return;
+  }
+  const cases = [
+    ["cut", "x.zip.001"],
+    ["cut", "x.zip.002"],
+    ["split", "x.zip"],
+    ["split", "x.z02"],
+  ];
+  for (const [kind, name] of cases) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, kind, "parts.manifest.json"), "utf8"));
+    const url = `${BASE}/parts/${kind}/${name}`;
+    const label = `parts, ${kind} opened at ${name}`;
+    const ins = await run({ type: "inspect", id: `p-${kind}-${name}`, url, credentials: "omit" }, final);
+    const r = ins.last.report;
+    check(ins.last.type === "inspected" && r.files === manifest.files.length && r.parts === manifest.parts, `${label}: ${r?.files} files in ${r?.parts} parts`, JSON.stringify(ins.last).slice(0, 400));
+    const out = tempDir(`parts-${kind}`);
+    const ex = await run({ type: "extract", id: `p-${kind}-${name}:x`, url, jobs: 3, credentials: "omit" }, final, out);
+    check(ex.last.type === "done", `${label}: extracted`, JSON.stringify(ex.last).slice(0, 400));
+    const bad = manifest.files.filter((f) => !fs.existsSync(path.join(out, ...f.name.split("/"))) || sha256(path.join(out, ...f.name.split("/"))) !== f.sha256);
+    check(bad.length === 0, `${label}: every file matches its SHA-256`, bad.map((f) => f.name).join(", "));
+  }
+  const missing = await run({ type: "inspect", id: "p-missing", url: `${BASE}/parts/split-missing/x.zip`, credentials: "omit" }, final);
+  check(missing.last.type === "error" && missing.last.code === "part_missing" && /x\.z02/.test(missing.last.message), `parts: a missing part is named (${missing.last.code}: ${missing.last.message})`);
+  const single = await run({ type: "inspect", id: "p-one", url: `${BASE}/small.zip`, credentials: "omit" }, final);
+  check(single.last.report?.parts === 1, "parts: a normal zip is one part");
+}
+
+/**
+ * RAR archives through the whole engine: the fixtures in tools/fixtures/rar (see its README) are
+ * copied next to the other test data, listed, extracted with Range requests and checked by SHA-256.
+ */
+async function checkRar() {
+  const src = path.join(here, "fixtures", "rar");
+  const dir = path.join(DATA, "rar");
+  fs.cpSync(src, dir, { recursive: true });
+  const manifest = JSON.parse(fs.readFileSync(path.join(src, "manifest.json"), "utf8"));
+  const cases = [
+    ["rar5", "m3.rar", null],
+    ["rar5", "m0.rar", null],
+    ["rar5", "solid.rar", null],
+    ["rar5", "e8.rar", null],
+    ["rar5", "blake.rar", null],
+    ["rar5", "pass.rar", "test123"],
+    ["rar5", "pass-solid.rar", "test123"],
+    ["rar5", "hp.rar", "test123"],
+    ["rar5", "vol-m0.part01.rar", null],
+    ["rar5", "vol-m0.part05.rar", null],
+    ["rar5", "vol-solid.part01.rar", null],
+    ["rar5", "vol-hp.part01.rar", "test123"],
+    ["rar4", "test_read_format_rar.rar", null],
+    ["rar4", "test_read_format_rar_compress_best.rar", null],
+    ["rar4", "test_read_format_rar_filter.rar", null],
+    ["rar4", "test_read_format_rar4_solid_encrypted.rar", "password"],
+    ["rar4", "test_read_format_rar_encryption_header.rar", "12345678"],
+    ["rar4", "test_read_format_rar_multivolume.part0001.rar", null],
+    ["rar4", "test_read_format_rar_sfx.exe", null],
+  ];
+  for (const [ver, name, password] of cases) {
+    const want = ver === "rar5" ? manifest.rar5 : manifest.rar4[name.replace(/\.part0+1\.rar$/, ".part0001.rar")] || manifest.rar4[name];
+    const files = Object.entries(want || {}).filter(([, sum]) => sum);
+    const url = `${BASE}/rar/${ver}/${encodeURIComponent(name)}`;
+    const label = `rar, ${name}`;
+    const ins = await run({ type: "inspect", id: `r-${name}`, url, credentials: "omit", password }, final);
+    const r = ins.last.report;
+    check(ins.last.type === "inspected" && r.format === "rar", `${label}: listed (${r?.files} files in ${r?.parts} part(s))`, JSON.stringify(ins.last).slice(0, 400));
+    const out = tempDir(`rar-${name}`);
+    const ex = await run({ type: "extract", id: `r-${name}:x`, url, jobs: 3, credentials: "omit", password }, final, out);
+    check(ex.last.type === "done", `${label}: extracted`, JSON.stringify(ex.last).slice(0, 400));
+    const got = new Map(listFiles(out).map((f) => [f, sha256(path.join(out, f))]));
+    const sums = new Set(files.map(([, sum]) => sum));
+    // Every file written matches the manifest (by name; a name in a code page the manifest's
+    // tool read differently, by contents alone), and every file listed was written.
+    const bad = [...got].filter(([n, sum]) => !(want[n] === sum || (!(n in want) && sums.has(sum))));
+    const left = ex.last.left_out || 0;
+    check(got.size > 0 && bad.length === 0 && got.size + left === r.files, `${label}: ${got.size} files match their SHA-256${left ? `, ${left} links left out` : ""}`, bad.map(([n]) => n).join(", ") + ` | ${got.size} written + ${left} left out of ${r?.files}`);
+    if (ver === "rar5" && /solid/.test(name)) {
+      // One file from the middle of a solid group: the files before it are decoded and dropped.
+      const pick = "text.txt";
+      const one = tempDir(`rar-one-${name}`);
+      const ex1 = await run({ type: "extract", id: `r1-${name}`, url, jobs: 3, credentials: "omit", password, include: [pick] }, final, one);
+      const ok = ex1.last.type === "done" && fs.existsSync(path.join(one, pick)) && sha256(path.join(one, pick)) === manifest.rar5[pick] && listFiles(one).length === 1;
+      check(ok, `${label}: one file picked from the solid group`, JSON.stringify(ex1.last).slice(0, 300));
+      await checkSolidPreview(label, url, password, pick, manifest.rar5[pick]);
+    }
+  }
+  // The old volume names (x.rar, x.r00, x.r01 ...): the same RAR 4 volumes under those names.
+  const old = path.join(dir, "old");
+  fs.mkdirSync(old, { recursive: true });
+  for (let i = 1; i <= 4; i++) {
+    fs.copyFileSync(path.join(dir, "rar4", `test_read_format_rar_multivolume.part000${i}.rar`), path.join(old, i === 1 ? "mv.rar" : `mv.r0${i - 2}`));
+  }
+  for (const name of ["mv.rar", "mv.r01"]) {
+    const ins = await run({ type: "inspect", id: `r-old-${name}`, url: `${BASE}/rar/old/${name}`, credentials: "omit" }, final);
+    check(ins.last.type === "inspected" && ins.last.report.parts === 4 && ins.last.report.files === 5, `rar, old volume names opened at ${name}: ${ins.last.report?.files} files in ${ins.last.report?.parts} parts`, JSON.stringify(ins.last).slice(0, 300));
+  }
+  fs.rmSync(path.join(old, "mv.r01"));
+  const gap = await run({ type: "inspect", id: "r-old-gap", url: `${BASE}/rar/old/mv.rar`, credentials: "omit" }, final);
+  check(gap.last.type === "error" && gap.last.code === "part_missing" && /mv\.r01/.test(gap.last.message), `rar: a missing volume is named (${gap.last.code}: ${gap.last.message})`);
+  fs.rmSync(old, { recursive: true });
+
+  const noPw = await run({ type: "inspect", id: "r-hp-nopw", url: `${BASE}/rar/rar5/hp.rar`, credentials: "omit" }, final);
+  check(noPw.last.type === "error" && noPw.last.code === "password_needed", `rar: an encrypted file list asks for the password (${noPw.last.code})`);
+  const badPw = await run({ type: "inspect", id: "r-hp-bad", url: `${BASE}/rar/rar5/hp.rar`, credentials: "omit", password: "nope" }, final);
+  check(badPw.last.type === "error" && badPw.last.code === "password_wrong", `rar: a wrong password for the list is said so (${badPw.last.code})`);
+  const exBad = await run({ type: "extract", id: "r-pass-bad", url: `${BASE}/rar/rar5/pass.rar`, credentials: "omit", password: "nope" }, final, tempDir("rar-badpw"));
+  check(exBad.last.type === "error" && exBad.last.code === "password_wrong", `rar: a wrong password for the files is refused before writing (${exBad.last.code})`);
+}
+
+/**
+ * The preview of one file in the middle of a solid block (7z, RAR): the engine's `entry` reply,
+ * then the bytes the way the viewer reads them, both as chunks (text, which can stop early) and
+ * as a stream (images and the rest). The files before it in the block are decoded first.
+ */
+async function checkSolidPreview(label, url, password, pick, want) {
+  const ask = session();
+  const ins = await ask({ type: "inspect", id: `pv-${label}`, url, credentials: "omit", password }, final);
+  const reply = ins.last.type === "inspected" ? (await ask({ type: "entry", id: `pv-${label}`, path: pick }, (m) => m.type === "entry" || m.type === "error")).last : ins.last;
+  if (reply.type !== "entry") return check(false, `${label}: preview of ${pick}`, JSON.stringify(reply).slice(0, 300));
+  const read = async (fn) => {
+    try {
+      return await fn();
+    } catch (e) {
+      return `error: ${e.message}`;
+    }
+  };
+  const chunked = await read(async () => {
+    const { gen, reader } = await entryChunksOf(reply, password);
+    const parts = [];
+    for await (const c of gen) parts.push(c);
+    reader.cancel();
+    return sha256Of(Buffer.concat(parts));
+  });
+  const streamed = await read(async () => sha256Of(Buffer.from(await new Response(entryStream(reply, password)).arrayBuffer())));
+  check(chunked === want && streamed === want, `${label}: preview of ${pick} from the middle of the solid block (as text and as a stream)`, `chunks: ${chunked === want || chunked}, stream: ${streamed === want || streamed}`);
+}
+
+/**
+ * 7z archives through the whole engine: the archives tools/make_7z_fixtures.py writes, copied next
+ * to the other test data, listed, extracted with Range requests and checked by SHA-256.
+ */
+async function check7z() {
+  const src = path.join(FIXTURES, "7z");
+  if (!fs.existsSync(path.join(src, "manifest.json"))) {
+    check(false, "7z: test archives missing (python tools/make_7z_fixtures.py, see its header)");
+    return;
+  }
+  const dir = path.join(DATA, "7z");
+  fs.cpSync(src, dir, { recursive: true });
+  const manifest = JSON.parse(fs.readFileSync(path.join(src, "manifest.json"), "utf8"));
+  for (const [name, m] of Object.entries(manifest)) {
+    const files = Object.entries(m.files || {});
+    const url = `${BASE}/7z/${encodeURIComponent(name)}`;
+    const label = `7z, ${name}`;
+    const ins = await run({ type: "inspect", id: `z-${name}`, url, credentials: "omit", password: m.password || null }, final);
+    if (m.error) {
+      // Hostile archives: refused when listed, or when extracted.
+      let last = ins.last;
+      if (last.type === "inspected") last = (await run({ type: "extract", id: `z-${name}:x`, url, jobs: 3, credentials: "omit" }, final, tempDir(`7z-${name}`))).last;
+      check(last.type === "error" && new RegExp(m.error, "i").test(`${last.message} ${last.detail}`), `${label}: refused (${last.code}: ${last.message?.slice(0, 90)})`, JSON.stringify(last).slice(0, 300));
+      continue;
+    }
+    const r = ins.last.report;
+    check(ins.last.type === "inspected" && r.format === "7z", `${label}: listed (${r?.files} files in ${r?.parts} part(s))`, JSON.stringify(ins.last).slice(0, 300));
+    if (/unsupported/i.test(m.note || "")) {
+      const ex = await run({ type: "extract", id: `z-${name}:x`, url, jobs: 3, credentials: "omit" }, final, tempDir(`7z-${name}`));
+      check(ex.last.type === "error" && ex.last.code === "unsupported_entries", `${label}: refused before writing (${ex.last.code})`);
+      continue;
+    }
+    const out = tempDir(`7z-${name}`);
+    const ex = await run({ type: "extract", id: `z-${name}:x`, url, jobs: 3, credentials: "omit", password: m.password || null }, final, out);
+    check(ex.last.type === "done", `${label}: extracted`, JSON.stringify(ex.last).slice(0, 300));
+    const bad = files.filter(([n, f]) => !fs.existsSync(path.join(out, ...n.split("/"))) || sha256(path.join(out, ...n.split("/"))) !== f.sha256);
+    check(files.length > 0 && bad.length === 0, `${label}: ${files.length} files match their SHA-256`, bad.map(([n]) => n).slice(0, 5).join(", "));
+    if (files.length >= 5) {
+      // One file from late in a block: the files before it are decoded and dropped.
+      const [pick, want] = files[files.length - 2];
+      const one = tempDir(`7z-one-${name}`);
+      const ex1 = await run({ type: "extract", id: `z1-${name}`, url, jobs: 3, credentials: "omit", password: m.password || null, select: { paths: [pick], exclude: [] } }, final, one);
+      check(ex1.last.type === "done" && listFiles(one).length === 1 && sha256(path.join(one, listFiles(one)[0])) === want.sha256, `${label}: one file picked (${pick})`, JSON.stringify(ex1.last).slice(0, 300));
+      if (name === "solid_many.7z" || name === "real_bcj2.7z") await checkSolidPreview(label, url, m.password || null, pick, want.sha256);
+    }
+  }
+  // Solid blocks on the cost screen: a pick in two of the four blocks costs each block up to its
+  // last picked file; one block per file has nothing to show.
+  {
+    const same = session();
+    const url = `${BASE}/7z/blocks.7z`;
+    const ins = await same({ type: "inspect", id: "zb", url, credentials: "omit" }, final);
+    const names = Object.keys(manifest["blocks.7z"].files);
+    const ms = await same({ type: "measure", id: "zb", select: { paths: [names[0], names[11]], exclude: [] } }, (x) => x.type === "measured" || x.type === "error");
+    const bl = ms.last.blocks || [];
+    check(
+      ins.last.report?.blocks?.length === 4 && bl.length === 2 && bl[0].need < bl[0].packed && bl.every((x) => x.files === 1) && ms.last.compressed === bl[0].need + bl[1].need,
+      `7z, blocks.7z: two picked files cost ${bl.map((x) => `${x.need} of ${x.packed}`).join(" and ")} bytes of their blocks`,
+      JSON.stringify(ms.last).slice(0, 300),
+    );
+    const flat = session();
+    await flat({ type: "inspect", id: "zn", url: `${BASE}/7z/nonsolid.7z`, credentials: "omit" }, final);
+    const mn = await flat({ type: "measure", id: "zn", select: { paths: Object.keys(manifest["nonsolid.7z"].files).slice(0, 2), exclude: [] } }, (x) => x.type === "measured" || x.type === "error");
+    check(mn.last.type === "measured" && !mn.last.blocks, "7z, nonsolid.7z: one block per file, no block lines");
+    const out = tempDir("7z-programs");
+    const ex = await same({ type: "extract", id: "zb:x", url, jobs: 2, credentials: "omit" }, final, out);
+    check(ex.last.type === "done" && ex.last.crc_checked === ex.last.files && ex.last.size_checked === 0 && ex.last.programs === 0, `7z, blocks.7z: ${ex.last.crc_checked} files checked by CRC-32, no programs`);
+  }
+  // The Done screen's programs line: by type, the most common first, not fooled by a name's middle.
+  {
+    const { Safety } = await import("../extension/engine/plan.js");
+    const s = new Safety();
+    for (const [n, crc] of [["setup.EXE", true], ["tools/run.bat", true], ["b/inst.exe", false], ["notes.exe.txt", true], ["data.csv", false]]) s.add(n, crc);
+    const r = s.summary();
+    check(r.programs === 3 && r.program_types.join() === "exe,bat" && r.crc_checked === 3 && r.size_checked === 2, `programs counted by type (${r.programs}: ${r.program_types.join(", ")}), checks counted (${r.crc_checked} CRC-32, ${r.size_checked} size)`);
+  }
+  const noPw = await run({ type: "inspect", id: "z-hdr-nopw", url: `${BASE}/7z/aes_hdr.7z`, credentials: "omit" }, final);
+  check(noPw.last.type === "error" && noPw.last.code === "password_needed", `7z: an encrypted file list asks for the password (${noPw.last.code})`);
+  const exBad = await run({ type: "extract", id: "z-aes-bad", url: `${BASE}/7z/aes.7z`, credentials: "omit", password: "nope" }, final, tempDir("7z-badpw"));
+  check(exBad.last.type === "error" && exBad.last.code === "password_wrong", `7z: a wrong password is refused (${exBad.last.code})`);
+}
+
+/**
+ * ISO images through the whole engine: the images tools/make_iso_fixtures.py writes, copied next
+ * to the other test data, listed, extracted with Range requests and checked by SHA-256.
+ */
+async function checkIso() {
+  const src = path.join(FIXTURES, "iso");
+  if (!fs.existsSync(path.join(src, "manifest.json"))) {
+    check(false, "iso: test images missing (python tools/make_iso_fixtures.py, see its header)");
+    return;
+  }
+  fs.cpSync(src, path.join(DATA, "iso"), { recursive: true });
+  const manifest = JSON.parse(fs.readFileSync(path.join(src, "manifest.json"), "utf8"));
+  const matches = (out, files) => files.filter(([n, f]) => !fs.existsSync(path.join(out, ...n.split("/"))) || sha256(path.join(out, ...n.split("/"))) !== f.sha256);
+  for (const [name, m] of Object.entries(manifest)) {
+    const url = `${BASE}/iso/${encodeURIComponent(name)}`;
+    const label = `iso, ${name}`;
+    const files = Object.entries(m.files || {});
+    const want = m.expect || {};
+    const ins = await run({ type: "inspect", id: `i-${name}`, url, credentials: "omit" }, final);
+    if (want.code && ins.last.type === "error") {
+      check(ins.last.code === want.code && (!want.text || ins.last.message.includes(want.text) || ins.last.detail?.includes(want.text)), `${label}: refused when listed (${ins.last.code}: ${ins.last.message.slice(0, 80)})`);
+      continue;
+    }
+    check(ins.last.type === "inspected" && ins.last.report.format === "iso", `${label}: listed (${ins.last.report?.files} files)`, JSON.stringify(ins.last).slice(0, 300));
+    const out = tempDir(`iso-${name}`);
+    const ex = await run({ type: "extract", id: `i-${name}:x`, url, jobs: 3, credentials: "omit" }, final, out);
+    if (want.code || want.refused || want.extract) {
+      check(ex.last.type === "error", `${label}: extracting everything is refused (${ex.last.code}: ${ex.last.message?.slice(0, 80)})`, JSON.stringify(ex.last).slice(0, 300));
+      // `extract` and `refused` name the hostile files; the rest must still come out.
+      const hostile = want.extract ? [want.extract] : want.refused || [];
+      const good = files.map(([n]) => n).filter((n) => !hostile.includes(n));
+      const one = tempDir(`iso-good-${name}`);
+      const ex1 = await run({ type: "extract", id: `i1-${name}`, url, jobs: 3, credentials: "omit", select: { paths: good, exclude: [] } }, final, one);
+      const bad = matches(one, files.filter(([n]) => good.includes(n)));
+      check(ex1.last.type === "done" && bad.length === 0, `${label}: the good files still extract (${good.join(", ").slice(0, 60)})`, JSON.stringify(ex1.last).slice(0, 300));
+      continue;
+    }
+    const bad = matches(out, files);
+    const left = ex.last.left_out || 0;
+    check(ex.last.type === "done" && bad.length === 0 && left === (m.links || []).length, `${label}: ${files.length} files match their SHA-256${left ? `, ${left} links left out` : ""}`, bad.map(([n]) => n).slice(0, 5).join(", ") + JSON.stringify(ex.last).slice(0, 200));
+  }
+}
+
+/**
+ * .tar with Range requests, .tar.gz and .gz in one pass, and the .tar.gz file list: the archives
+ * tools/make_tar_fixtures.py writes, through the whole engine, checked by SHA-256.
+ */
+async function checkTar() {
+  const src = path.join(FIXTURES, "tar");
+  if (!fs.existsSync(path.join(src, "manifest.json"))) {
+    check(false, "tar: test archives missing (python tools/make_tar_fixtures.py, see its header)");
+    return;
+  }
+  // many.tar (100 MB) stays out: the tar test reads it; its .tar.gz is enough here.
+  fs.cpSync(src, path.join(DATA, "tar"), { recursive: true, filter: (f) => !f.endsWith("many.tar") });
+  const manifest = JSON.parse(fs.readFileSync(path.join(src, "manifest.json"), "utf8"));
+  const url = (name) => `${BASE}/tar/${encodeURIComponent(name)}`;
+  const wrong = (out, files) => files.filter((f) => !fs.existsSync(path.join(out, ...f.name.split("/"))) || sha256(path.join(out, ...f.name.split("/"))) !== f.sha256);
+  for (const [name, m] of Object.entries(manifest)) {
+    if (name === "many.tar") continue;
+    const label = `tar, ${name}`;
+    const gz = /\.(gz|tgz)$/.test(name);
+    const ins = await run({ type: "inspect", id: `t-${name}`, url: url(name), credentials: "omit" }, final);
+    if (m.index_error) {
+      check(ins.last.type === "error" && `${ins.last.message} ${ins.last.detail}`.includes(m.index_error) && (!m.code || ins.last.code === m.code), `${label}: refused when listed (${ins.last.code}: ${ins.last.message?.slice(0, 70)})`);
+      continue;
+    }
+    if (gz && !m.error) {
+      const one = ins.last.info;
+      check(ins.last.type === "error" && ins.last.code === "one_pass" && one?.format === (m.gz_name || m.error ? "gz" : "tar.gz"), `${label}: no list from Range requests, one pass offered (${one?.format}, ${one?.size} bytes)`, JSON.stringify(ins.last).slice(0, 300));
+    }
+    const out = tempDir(`tar-${name}`);
+    // Sparse files are listed, not extracted: the rest is picked.
+    const select = m.sizes ? { paths: m.files.map((f) => f.name), exclude: [] } : undefined;
+    const ex = await run({ type: "extract", id: `t-${name}:x`, url: url(name), jobs: 3, credentials: "omit", stream: gz, format: one(gz, m), select }, final, out);
+    if (m.error || m.refused) {
+      const want = m.error || m.why;
+      check(ex.last.type === "error" && `${ex.last.message} ${ex.last.detail}`.includes(want), `${label}: refused (${ex.last.code}: ${ex.last.message?.slice(0, 70)})`, JSON.stringify(ex.last).slice(0, 300));
+      continue;
+    }
+    check(ex.last.type === "done", `${label}: extracted${gz ? " in one pass" : ""}`, JSON.stringify(ex.last).slice(0, 300));
+    if (m.gz_name) {
+      const f = path.join(out, m.gz_name);
+      check(fs.existsSync(f) && sha256(f) === m.sha256 && listFiles(out).length === 1, `${label}: ${m.gz_name} with the right SHA-256`, listFiles(out).join(", "));
+      continue;
+    }
+    if (!m.files && !m.count) {
+      // A hard link pointing out of the folder: listed, left out, never followed.
+      check(!listFiles(out).includes(m.unsupported) && ex.last.left_out >= 1, `${label}: ${m.unsupported} left out (${m.why}), never followed`, listFiles(out).join(", "));
+      continue;
+    }
+    if (m.count) {
+      const sample = Object.entries(m.sample);
+      const bad = sample.filter(([n, sum]) => !fs.existsSync(path.join(out, ...n.split("/"))) || sha256(path.join(out, ...n.split("/"))) !== sum.sha256);
+      check(ex.last.files === m.count && bad.length === 0, `${label}: ${ex.last.files} files, the sampled ones right`, bad.map(([n]) => n).join(", "));
+    } else {
+      const bad = wrong(out, m.files);
+      check(bad.length === 0, `${label}: ${m.files.length} files match their SHA-256${ex.last.left_out ? `, ${ex.last.left_out} left out` : ""}`, bad.map((f) => f.name).join(", "));
+    }
+    // tar keeps no checksums: every file is checked by its size, and the Done screen says so.
+    if (!m.count && m.files?.length) check(ex.last.size_checked === ex.last.files && ex.last.crc_checked === 0, `${label}: ${ex.last.size_checked} files checked by size (no checksums in tar)`);
+    if (name === "dali.tar") check(ins.last.report.index_bytes < 64 * 1024, `${label}: the list came from dali.idx (${ins.last.report.index_bytes} bytes read)`);
+    if (gz && !m.count && m.files?.length > 2) {
+      // "Show the file list first": one pass to list, then one that stops after the picked file.
+      const same = session();
+      const sc = await same({ type: "scan", id: `ts-${name}`, url: url(name), credentials: "omit" }, final);
+      check(sc.last.type === "inspected" && sc.last.report.files === m.files.length + (ins.last.left || 0), `${label}: the file list after one pass (${sc.last.report?.files} files)`, JSON.stringify(sc.last).slice(0, 300));
+      const pick = m.files[0];
+      // The cost of one picked file: the compressed bytes up to its end, not the whole file.
+      const ms = await same({ type: "measure", id: `ts-${name}`, select: { paths: [pick.name], exclude: [] } }, (x) => x.type === "measured" || x.type === "error");
+      const b = ms.last.blocks?.[0];
+      check(ms.last.type === "measured" && b && b.need > 0 && b.need <= b.packed && ms.last.compressed === b.need && b.packed === sc.last.report.blocks?.[0]?.packed, `${label}: one picked file costs ${b?.need} of ${b?.packed} compressed bytes`, JSON.stringify(ms.last).slice(0, 300));
+      const picked = tempDir(`tar-pick-${name}`);
+      const ex1 = await same({ type: "extract", id: `ts-${name}:x`, url: url(name), credentials: "omit", stream: true, format: "tar.gz", select: { paths: [pick.name], exclude: [] } }, final, picked);
+      check(ex1.last.type === "done" && listFiles(picked).length === 1 && wrong(picked, [pick]).length === 0 && ex1.last.stopped_early, `${label}: one picked file, the download stopped after it (${ex1.last.downloaded_bytes} bytes)`, JSON.stringify(ex1.last).slice(0, 300));
+    }
+  }
+}
+
+/** The one-pass format a test archive's name asks for. */
+const one = (gz, m) => (!gz ? undefined : m.gz_name || m.error ? "gz" : "tar.gz");
+
+/** Python's zipfile reads `zip` (CRC-32 of every member) and finds the same files as in `dir`. */
+function sameAsFolder(zip, dir) {
+  const py = `
+import hashlib, os, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+bad = z.testzip()
+if bad: sys.exit("bad CRC: " + bad)
+got = {i.filename: hashlib.sha256(z.read(i)).hexdigest() for i in z.infolist() if not i.is_dir()}
+want = {}
+for root, _, names in os.walk(sys.argv[2]):
+    for n in names:
+        p = os.path.join(root, n)
+        want[os.path.relpath(p, sys.argv[2]).replace(os.sep, "/")] = hashlib.sha256(open(p, "rb").read()).hexdigest()
+if got != want: sys.exit("differs: " + ", ".join(sorted(set(got) ^ set(want)) or [k for k in got if got[k] != want.get(k)])[:300])
+print(len(got))
+`;
+  const r = spawnSync("python", ["-c", py, zip, dir], { encoding: "utf8" });
+  return { ok: r.status === 0, files: Number(r.stdout.trim()) || 0, why: (r.stderr || r.stdout).trim().slice(-300) };
+}
+
+/**
+ * "Save as one zip": the same files as a normal extraction, in one zip that Python's zipfile and
+ * LinkUnzip's own reader both read back with every CRC-32 right.
+ */
+async function checkAsZip() {
+  const cases = [
+    ["small.zip", `${BASE}/small.zip`, {}],
+    ["small.zip in one pass", `${BASE}/small.zip`, { stream: true }],
+    ["blocks.7z (solid)", `${BASE}/7z/blocks.7z`, {}],
+    ["pass-solid.rar", `${BASE}/rar/rar5/pass-solid.rar`, { password: "test123" }],
+  ];
+  for (const [label, url, extra] of cases) {
+    if (!(await fetch(url, { method: "HEAD" }).then((r) => r.ok).catch(() => false))) {
+      check(false, `as one zip, ${label}: test archive missing (the rar and 7z groups copy theirs)`);
+      continue;
+    }
+    const plain = tempDir(`aszip-plain-${label}`);
+    await run({ type: "extract", id: `az-p-${label}`, url, jobs: 4, credentials: "omit", ...extra }, final, plain);
+    const out = tempDir(`aszip-${label}`);
+    const ex = await run({ type: "extract", id: `az-${label}`, url, jobs: 4, credentials: "omit", asZip: { name: "picked.zip" }, ...extra }, final, out);
+    const zip = path.join(out, "picked.zip");
+    check(ex.last.type === "done" && fs.existsSync(zip) && listFiles(out).length === 1 && ex.last.output_zip_bytes === fs.statSync(zip).size, `as one zip, ${label}: one file, ${ex.last.output_zip_bytes} bytes`, JSON.stringify(ex.last).slice(0, 300));
+    const py = sameAsFolder(zip, plain);
+    check(py.ok, `as one zip, ${label}: Python's zipfile reads the same ${py.files} files, CRC-32s right`, py.why);
+    fs.mkdirSync(path.join(DATA, "aszip"), { recursive: true });
+    const served = `aszip/${label.replace(/[^a-z0-9]+/gi, "-")}.zip`;
+    fs.copyFileSync(zip, path.join(DATA, served));
+    const back = tempDir(`aszip-back-${label}`);
+    const rb = await run({ type: "extract", id: `az-b-${label}`, url: `${BASE}/${served}`, jobs: 4, credentials: "omit" }, final, back);
+    const again = sameAsFolder(zip, back);
+    check(rb.last.type === "done" && again.ok, `as one zip, ${label}: LinkUnzip reads it back (${rb.last.files} files)`, again.why + JSON.stringify(rb.last).slice(0, 200));
+  }
+
+  // A file that fails after part of it went into the zip is cut out again; the others stay.
+  const { zipSink } = await import("../extension/engine/zipwrite.js");
+  const root = tempDir("aszip-unit");
+  const z = zipSink(nodeSink(root), "u.zip");
+  const big = crypto.randomBytes(3 << 20);
+  const a = await z.create(["a.bin"], { usize: big.length });
+  const b = await z.create(["b.txt"], { usize: 12 });
+  await a.write(big.subarray(0, 1 << 20));
+  await b.write(new TextEncoder().encode("hello, world"));
+  const closingB = b.close();
+  await a.abort();
+  await closingB;
+  const c = await z.create(["dir/c.bin"], { usize: big.length });
+  await c.write(big);
+  await c.close();
+  await z.mkdir(["empty"]);
+  await z.finish();
+  const ref = tempDir("aszip-unit-ref");
+  fs.writeFileSync(path.join(ref, "b.txt"), "hello, world");
+  fs.mkdirSync(path.join(ref, "dir"));
+  fs.writeFileSync(path.join(ref, "dir", "c.bin"), big);
+  const u = sameAsFolder(path.join(root, "u.zip"), ref);
+  check(u.ok, `as one zip: a file aborted halfway is cut out, the next ones are right (${u.files} files)`, u.why);
+}
+
 /** Entries for a Tree without a zip: `count` files spread over folders, stored, unencrypted. */
 function syntheticEntries(count) {
   const exts = ["jpg", "png", "txt", "csv", "JPG"];
@@ -1235,9 +1704,9 @@ async function waitForServer() {
 }
 
 /**
- * The engine's own record of what runs: a second request under the same id keeps its entry when
- * the first one ends, and hello names what still runs (the background counts those as alive after
- * a restart of its worker).
+ * The engine's own record of what runs: a second request under the same id stops the first one,
+ * which then says nothing, keeps its entry when the first one ends, and hello names what still
+ * runs (the background counts those as alive after a restart of its worker).
  */
 async function checkRunning() {
   const replies = [];
@@ -1246,21 +1715,19 @@ async function checkRunning() {
     e = createEngine({
       post: (m) => {
         replies.push(m);
-        if (m.type === "error" && m.id === "twin") {
-          // The first read failed; the second one, same id, still runs. (Looked at just after
-          // the post: the error is posted before the failed read tidies up.)
-          queueMicrotask(() => {
-            check(e.busy, "running: a second read under the same id stays known when the first one ends");
-            e.handle({ type: "hello" });
-          });
-        }
         if (m.type === "inspected") resolve();
       },
       openSink: async (t) => nodeSink(t),
     });
     e.handle({ type: "inspect", id: "twin", url: `${BASE}/no-such-file.zip`, credentials: "omit" });
     e.handle({ type: "inspect", id: "twin", url: `${BASE}/many.zip`, credentials: "omit" });
+    // The first read stops at once; the second one, same id, still runs.
+    setTimeout(() => {
+      check(e.busy, "running: a second read under the same id stays known when the first one ends");
+      e.handle({ type: "hello" });
+    }, 0);
   });
+  check(!replies.some((m) => m.type === "error" && m.id === "twin"), "running: the first read, replaced by the second, posts no error");
   const hello = replies.find((m) => m.type === "hello");
   check(hello?.running?.includes("twin"), `running: hello names the read still going (${JSON.stringify(hello?.running)})`);
   check(!e.busy, "running: nothing left once both reads ended");
@@ -1295,6 +1762,12 @@ async function main() {
     if (wanted("sample")) checkSample();
     if (wanted("selection")) await checkSelection();
     if (wanted("running")) await checkRunning();
+    if (wanted("parts")) await checkParts();
+  if (wanted("rar")) await checkRar();
+  if (wanted("7z")) await check7z();
+  if (wanted("tar")) await checkTar();
+  if (wanted("iso")) await checkIso();
+  if (wanted("aszip")) await checkAsZip();
     if (!wanted("rest")) return;
 
     // Ordinary archives: small (stored + deflate + unicode), streamed (data descriptors), many files.

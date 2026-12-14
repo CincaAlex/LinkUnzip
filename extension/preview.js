@@ -11,20 +11,20 @@
 // player stops instead of showing changed data. Tokens are kept in chrome.storage.session
 // (without the password), so a restarted worker still knows them; a password only in memory.
 
-import { dataStartOf, entryBody } from "./engine/entry.js";
+import { formatOf } from "./engine/archive.js";
+import { entryStream, seekableStart } from "./engine/read.js";
 import { Source } from "./engine/source.js";
-import { isEncrypted } from "./engine/zip.js";
 
 const PREFIX = "/preview/";
 /** Tokens older than this are forgotten. */
 const MAX_AGE_MS = 12 * 60 * 60 * 1000;
-const tokens = new Map(); // token -> { source, entry, mime, dataStart, downloaded, created }
+const tokens = new Map(); // token -> { format, source, entry, mime, dataStart, downloaded, created }
 const secrets = new Map(); // token -> the zip's password
 
 async function save() {
   const now = Date.now();
   for (const [t, info] of tokens) if (now - info.created > MAX_AGE_MS) tokens.delete(t);
-  const plain = Object.fromEntries([...tokens].map(([t, { source, entry, mime, created }]) => [t, { source, entry, mime, created }]));
+  const plain = Object.fromEntries([...tokens].map(([t, { format, source, entry, mime, created }]) => [t, { format, source, entry, mime, created }]));
   await chrome.storage.session.set({ previewTokens: plain }).catch(() => {});
 }
 
@@ -39,13 +39,15 @@ async function lookup(token) {
 }
 
 /** A file of the viewer's, served at the address this returns. */
-export async function registerPreview({ source, entry, mime, password }) {
+export async function registerPreview({ format, source, entry, mime, password }) {
   const token = crypto.randomUUID();
-  tokens.set(token, { source, entry, mime, downloaded: 0, created: Date.now() });
+  tokens.set(token, { format, source, entry, mime, downloaded: 0, created: Date.now() });
   if (password) secrets.set(token, password);
   await save();
   const name = encodeURIComponent(entry.name.slice(entry.name.lastIndexOf("/") + 1));
-  return { token, url: chrome.runtime.getURL(`${PREFIX.slice(1)}${token}/${name}`) };
+  // Seekable: the player can ask for any part, and only that part is downloaded.
+  const seekable = formatOf(format).storedAsIs(entry);
+  return { token, url: chrome.runtime.getURL(`${PREFIX.slice(1)}${token}/${name}`), seekable };
 }
 
 /** How much this preview has downloaded so far. */
@@ -111,13 +113,12 @@ async function answer(request, token) {
   const part = range ? { status: 206, headers: { ...headers, "Content-Range": `bytes ${start}-${end}/${entry.usize}`, "Content-Length": String(length) } } : { status: 200, headers: { ...headers, "Content-Length": String(length) } };
   if (!length) return new Response(new Uint8Array(0), part);
   try {
-    const src = Source.from(info.source);
-    if (entry.method === 0 && !isEncrypted(entry)) {
-      info.dataStart ??= await dataStartOf(src, entry);
-      const resp = await src.openRange(info.dataStart + start, info.dataStart + end);
+    if (formatOf(info.format).storedAsIs(entry)) {
+      info.dataStart ??= await seekableStart(info);
+      const resp = await Source.from(info.source).openRange(info.dataStart + start, info.dataStart + end);
       return new Response(counted(resp.body, info), part);
     }
-    const body = entryBody(src, entry, entry.regionEnd, secrets.get(token) ?? null, {
+    const body = entryStream(info, secrets.get(token) ?? null, {
       skip: start,
       limit: length,
       onData: (n) => (info.downloaded += n),

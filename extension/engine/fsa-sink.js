@@ -275,6 +275,15 @@ export function folderSink(root, label, folder = null) {
           pending = [];
           await writable?.abort().catch(() => {});
         },
+        /** Cut the file back to `size` bytes; the next write goes on from there. */
+        async truncate(size) {
+          await flush();
+          try {
+            await writable.truncate(size);
+          } catch (e) {
+            throw fsError(e, what);
+          }
+        },
       };
     },
 

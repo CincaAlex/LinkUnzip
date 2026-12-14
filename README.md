@@ -83,9 +83,10 @@ Downloads matched a normal download of the zip byte for byte. Only the optional
   LinkUnzip; *Copy as command* gives a Python script (Linux, Mac or Windows, nothing to install), a
   `remotezip` line or the helper's command line for the same files.
 - **Preview without extracting.** The eye at the end of a file row opens it in a tab: text and code,
-  CSV and JSON Lines as a table, JSON, NumPy `.npy`, images, PDF, audio and video. Only that file is
-  downloaded. The optional *image grid* shows a folder's images as thumbnails, loaded as you scroll
-  and never saved.
+  CSV and JSON Lines as a table, JSON, NumPy `.npy`, Parquet (columns and the first 200 rows),
+  images, PDF, audio and video. Only that file is downloaded, and for a Parquet file stored as it is
+  in the archive, only its footer and first rows. The optional *image grid* shows a folder's images
+  as thumbnails, loaded as you scroll and never saved.
 - **Recent zips and folders**, one click to open or pick again. Kept on your PC only.
 - **Every file checked.** Each file is checked (size and CRC-32) before it gets its real name. A file
   that doesn't check out never appears.
@@ -99,9 +100,15 @@ Downloads matched a normal download of the zip byte for byte. Only the optional
   outer zip.
 - **Servers that send the whole file at once,** like GitHub's green *Download ZIP*: *Extract
   everything (one pass)* reads the zip once, still without saving it.
-- **In 8 languages.** English, Deutsch, Español, Français, Italiano, 日本語, Português (Brasil)
-  and Română: it follows the browser, or pick one in Settings.
+- **In 10 languages.** English, Deutsch, Español, Français, Italiano, 日本語, Português (Brasil),
+  Română, Русский and Українська: it follows the browser, or pick one in Settings.
 - **Big archives.** ZIP64, no 2 GB limit.
+- **7z, RAR, tar, .tar.gz, .gz and ISO** (from 1.5.0), solid archives and archives in parts
+  (.zip.001, .z01, .7z.001, .part1.rar, .r00) too. For a solid 7z or RAR the *Cost Analysis* shows
+  how much of each block the picked files cost; a .tar.gz is read once from the start (everything,
+  a pattern, or the file list first). A RAR keeps no list of its files in one place, so one with
+  tens of thousands of files can take a while to list on a slow server.
+- **Save as one zip.** The picked files can go into one new zip instead of a folder.
 - **Datasets.** Take one folder of a [Kaggle dataset](https://linkunzip.app/kaggle-dataset-download-part)
   or a few files of a [Hugging Face dataset zip](https://linkunzip.app/hugging-face-dataset-zip)
   instead of downloading all of it.
@@ -182,7 +189,8 @@ Also good to know:
   `*.dll, docs/*`), *Sample...*, *Share...* and, with the image grid on, *Grid*.
 - **Settings** (gear icon): light or dark theme, where files go (Downloads or a folder you choose),
   parallel connections (1 to 16), language, reading zip links on every site, the login options,
-  *Catch .zip downloads* (offers LinkUnzip whenever the browser starts downloading a zip), *Remember
+  *Catch archive downloads* (offers LinkUnzip whenever the browser starts downloading an archive,
+  any size or only above 10 MB, 100 MB or 1 GB), *Remember
   recent zips* and *Image grid*.
 
 ### Downloads or a folder you choose
@@ -202,7 +210,9 @@ call it `LinkUnzip` and pick that.
 
 - Compression other than the two common methods (stored and deflate), and PKWARE's strong
   encryption. LinkUnzip names the files it can't extract instead of failing silently.
-- RAR or 7z from a link, or creating archives.
+- Creating archives from your own files (*Save as one zip* only repacks files from an archive).
+- 7z methods other than LZMA, LZMA2, PPMd, BZip2 and Deflate (Zstandard, for one), and ISO images
+  that keep their files in UDF.
 - Downloads that only exist inside a web page (`blob:` links, like WhatsApp Web), or links that need
   a form POST or a one-time token.
 - The free space on your drive (browsers don't tell extensions).
@@ -347,9 +357,11 @@ helper does the same steps natively, and without Range support (`--stream`) it r
 once from start to end and extracts each entry as it arrives, including entries whose sizes only
 follow their data.
 
-**Limits:** stored and deflate entries only; ZipCrypto and WinZip AES are decrypted in the
-browser (the helper leaves password-protected zips to it); no multi-disk archives, self-extractors,
-timestamps or permissions; symbolic links are written as small text files. One big file uses one
+**Limits:** in a zip, stored and deflate entries only; ZipCrypto and WinZip AES are decrypted in
+the browser (the helper leaves password-protected zips to it); no timestamps or permissions;
+symbolic links in a zip are written as small text files (in 7z, RAR, tar and ISO they are listed
+and left out). The helper reads zips only: 7z, RAR, tar, ISO and archives in parts are extracted
+by the browser. One big file uses one
 connection, and a retry restarts that file.
 
 ## Build from source

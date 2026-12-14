@@ -8,7 +8,7 @@
 import { extensionOf, fileName } from "../fmt.js";
 import { HELD_BACK, heldBackType } from "./dl-sink.js";
 import { globToRegExp, listPath, nearestMark } from "./plan.js";
-import { isDir, needsPassword, unsupportedShort } from "./zip.js";
+import { zipFormat } from "./zip-format.js";
 
 export const MAX_LIMIT = 2000;
 /** Keep a reply well under the 64 MB a message may carry, even with absurdly long names. */
@@ -64,8 +64,10 @@ function addParents(set, path) {
 }
 
 export class Tree {
-  constructor(entries) {
+  /** `fmt` is the archive's format (archive.js): it says which entries are folders and so on. */
+  constructor(entries, fmt = zipFormat) {
     this.entries = entries;
+    this.fmt = fmt;
     this.folders = [this.newFolder("", "", -1)];
     this.byPath = new Map([["", 0]]);
     this.fileIndex = new Map(); // list path -> entry index
@@ -76,7 +78,7 @@ export class Tree {
     const nameKeys = new Array(entries.length); // a file's lowercase name, for sorting its folder
     entries.forEach((entry, i) => {
       const path = listPath(entry.name);
-      const dir = isDir(entry);
+      const dir = this.fmt.isDir(entry);
       const folderPart = dir ? path : path.slice(0, path.lastIndexOf("/") + 1);
       let current = 0;
       let start = 0;
@@ -144,7 +146,7 @@ export class Tree {
     folder.files_count += 1;
     folder.size += entry.usize;
     folder.compressed += entry.csize;
-    if (unsupportedShort(entry)) folder.unsupported += 1;
+    if (this.fmt.unsupportedShort(entry)) folder.unsupported += 1;
     if (HELD_BACK.has(ext)) this.addHeld(folder, ext, 1);
   }
 
@@ -187,11 +189,11 @@ export class Tree {
     const m = { files: 0, extracted: 0, compressed: 0, unsupported: 0 };
     const held = new Map();
     for (const e of this.entries) {
-      if (isDir(e) || !filter.matches(e.name)) continue;
+      if (this.fmt.isDir(e) || !filter.matches(e.name)) continue;
       m.files += 1;
       m.extracted += e.usize;
       m.compressed += e.csize;
-      if (unsupportedShort(e)) m.unsupported += 1;
+      if (this.fmt.unsupportedShort(e)) m.unsupported += 1;
       const ext = heldBackType(e.name);
       if (ext) held.set(ext, (held.get(ext) || 0) + 1);
     }
@@ -227,7 +229,7 @@ export class Tree {
         m.files += 1;
         m.extracted += e.usize;
         m.compressed += e.csize;
-        if (unsupportedShort(e)) m.unsupported += 1;
+        if (this.fmt.unsupportedShort(e)) m.unsupported += 1;
         const ext = heldBackType(e.name);
         if (ext) addHeld(ext, 1);
       }
@@ -333,7 +335,7 @@ export class Tree {
     const step = (dir) => {
       for (let k = at + dir; k >= 0 && k < files.length; k += dir) {
         const e = this.entries[files[k]];
-        if (!unsupportedShort(e)) return listPath(e.name);
+        if (!this.fmt.unsupportedShort(e)) return listPath(e.name);
       }
       return null;
     };
@@ -348,7 +350,7 @@ export class Tree {
   fileItem(i) {
     const e = this.entries[i];
     const path = listPath(e.name);
-    return { name: fileName(path), path, dir: false, size: e.usize, compressed: e.csize, unsupported: unsupportedShort(e), locked: needsPassword(e) };
+    return { name: fileName(path), path, dir: false, size: e.usize, compressed: e.csize, unsupported: this.fmt.unsupportedShort(e), locked: this.fmt.isLocked(e) };
   }
 }
 

@@ -303,6 +303,24 @@ async function main() {
     await sleep(400);
     const labels = await popup.$$eval("button", (bs) => bs.filter((x) => !x.hidden).map((x) => x.textContent.trim()));
     check(labels.includes("Open folder"), `the done view offers Open folder (Explorer, from the helper) (${labels.join(" | ")})`);
+
+    // ---- Turned off after a helper run: Resume goes to Chrome's Downloads, in the browser ----
+    await popup.click("#settings-btn");
+    await sleep(200);
+    await popup.click("#set-helper");
+    await sleep(500);
+    await popup.click("#settings-done");
+    const offJob = (await session()).jobs?.[job.id];
+    check(offJob?.target?.key === "downloads" && offJob.lastExtract?.target?.key === "downloads" && offJob.output === "Downloads > helper-top", `off: the helper's job goes back to Downloads, also for Resume (${offJob?.target?.key}, ${offJob?.lastExtract?.target?.key}, ${offJob?.output})`);
+    const resumed = await popup.evaluate((id) => chrome.runtime.sendMessage({ cmd: "resume", id }), job.id);
+    for (let i = 0; i < 300; i++) {
+      job = (await session()).jobs?.[job.id];
+      if (job?.phase === "done" || job?.phase === "error") break;
+      await sleep(100);
+    }
+    const inChrome = listFiles(chromeDownloads).sort();
+    check(resumed?.ok && job?.phase === "done" && job.via === "engine" && inChrome.length === 2, `off: Resume extracts in the browser into Chrome's Downloads (${job?.phase}, via ${job?.via}, ${inChrome.join(", ")})`, JSON.stringify(resumed) + JSON.stringify(job?.error));
+    await setSettings({ useHelper: true });
     await popup.close();
 
     // ---- On, but a job the helper can't do: the browser takes it and the popup says why -----

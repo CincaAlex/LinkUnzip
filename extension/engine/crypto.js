@@ -9,6 +9,7 @@
 
 import { coded, failed } from "./errors.js";
 import { CRC_TABLE } from "./crc32.js";
+import { AesCbcDecryptor } from "./rar/aes.js";
 
 const FLAG_ENCRYPTED = 1 << 0;
 const FLAG_DESCRIPTOR = 1 << 3;
@@ -467,3 +468,25 @@ export class HmacSha1 {
     return new Sha1().update(this.opad).update(this.inner.digest()).digest();
   }
 }
+
+// ------------------------------------------------------------------------------------------
+// AES-CBC decryption (7z's and RAR's encrypted data), shared with the RAR reader
+// ------------------------------------------------------------------------------------------
+
+
+/**
+ * A streaming AES-CBC decryptor for `key` (16, 24 or 32 bytes) and the 16-byte `iv`:
+ * `push(chunk, final)` returns what can be decrypted so far (whole blocks); with `final` a
+ * leftover partial block is an error, since CBC data always fills its last block.
+ */
+export function createAesCbcDecryptor(key, iv) {
+  const d = new AesCbcDecryptor(key, iv);
+  return {
+    push(chunk, final = false) {
+      const out = d.update(chunk);
+      if (final && d.used) throw failed("the encrypted data does not end on a whole AES block (corrupt archive)");
+      return out;
+    },
+  };
+}
+

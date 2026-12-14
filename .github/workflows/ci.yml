@@ -64,8 +64,37 @@ jobs:
       - name: Translations (every sentence in every language)
         run: node tools/i18n_check.mjs
 
+      # The 7z, tar and ISO test archives, written into %LOCALAPPDATA%\zipstream-test by the scripts
+      # in tools/. py7zr and pycdlib make some of them; they are used for the tests only.
+      - name: Test archives (7z, tar, ISO)
+        timeout-minutes: 15
+        run: |
+          python -m pip install --disable-pip-version-check py7zr==1.1.4 pycdlib==1.22.0
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools/make_7z_fixtures.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools/make_tar_fixtures.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools/make_iso_fixtures.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # Each archive reader on its own: RAR (archives in tools/fixtures/rar), 7z, tar and gzip, ISO,
+      # and the 7z codecs.
+      - name: Format tests
+        timeout-minutes: 20
+        run: |
+          node tools/rar_test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node tools/7z_test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node tools/tar_test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node tools/iso_test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node tools/codec_test.mjs --quick
+
       # The browser engine (extension/engine) under Node, against a local Range server, with the
-      # same generated zips as the Rust tests.
+      # same generated zips as the Rust tests, and the 7z, tar and ISO archives above.
       - name: Engine tests
         timeout-minutes: 30
         run: |
@@ -74,7 +103,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python tools/make_malicious_zips.py --out (Join-Path $data "malicious")
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools/make_test_archives.py parts --out $data
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           node tools/engine_test.mjs $data
+
+      # The Parquet preview, on Parquet files the test writes itself.
+      - name: Parquet preview tests
+        timeout-minutes: 5
+        run: node tools/parquet_test.mjs
 
       # The Python script the extension writes for another machine, run for real and compared
       # byte for byte with the zip's contents.

@@ -182,6 +182,14 @@ export function downloadsSink({ sub, label, save, saved, store = null }) {
           pieces.length = 0;
           chunks = [];
         },
+        /** Cut the file back to `size` bytes; the next write goes on from there. */
+        async truncate(n) {
+          fold();
+          const kept = new Blob(pieces).slice(0, n);
+          pieces.length = 0;
+          pieces.push(kept);
+          size = n;
+        },
       };
     },
 

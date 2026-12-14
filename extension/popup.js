@@ -4,14 +4,15 @@
 // Names, paths and messages come from archives and servers we do not control, so everything is
 // put on the page with textContent (via h()), never innerHTML.
 
-import { browserPage, isEdge } from "./config.js";
+import { REPORT_URL, browserPage, isEdge } from "./config.js";
 import { h } from "./dom.js";
 import { fileList } from "./filelist.js";
 import { askFolderPermission, folderPermission, getFolder, pickFolder as showFolderPicker, recentFolders, rememberFolder, setFolder } from "./folder.js";
 import { clock, fileNameFromUrl, files, folderNameFor, hostOf, humanBytes, humanDuration, joinPath, safeName, sitePattern } from "./fmt.js";
 import { ARCHIVES_SHORT, archiveChip, archiveGroups } from "./formats.js";
+import { ARCHIVE_PATTERN, archiveRows, isArchiveUrl } from "./names.js";
 import { LANGUAGES, browserLanguage as navigatorLanguage, list, loadLanguage, num, t, tn, translatePage } from "./i18n.js";
-import { accessRefused, describeError } from "./popup-errors.js";
+import { accessRefused, describeError, reportData } from "./popup-errors.js";
 import { menu } from "./menu.js";
 import { recentList, sampleTool, shareTool } from "./popup-tools.js";
 import { engineFor, helperCanExtract } from "./route.js";
@@ -35,6 +36,17 @@ let updater = null; // redraws the live numbers of the current view without rebu
 
 const send = (cmd, data = {}) => chrome.runtime.sendMessage({ cmd, ...data });
 
+/**
+ * `send` from a button that stays disabled until the answer, so a double click reads the zip
+ * once. A job that moves on redraws the view; after an error the button works again.
+ */
+async function sendOnce(button, cmd, data) {
+  button.disabled = true;
+  const res = await send(cmd, data).catch((e) => ({ ok: false, error: String(e) }));
+  if (!res?.ok) button.disabled = false;
+  return res;
+}
+
 // Saved folders Chrome gives no answer about (folderPermission): until one is picked again it
 // counts as no folder at all, so the views ask for a pick instead of a permission.
 const silentFolders = new Set();
@@ -51,6 +63,10 @@ function draftFor(job) {
     const sub = job.target?.sub || folderNameFor(job.name || "");
     d.target = { key: "helper", sub };
     d.output = joinPath(st.helperInfo.downloads_dir, sub);
+  } else if (job.target?.key === "helper") {
+    // The helper no longer extracts it: no folder until the background gives it its usual one.
+    d.target = null;
+    d.output = "";
   }
   return d;
 }
@@ -371,7 +387,8 @@ async function startExtraction(job, d, request, problem) {
     // The window starts it from storage: the password goes to the background's memory instead.
     const { password, ...rest } = request;
     if (password) await send("setPassword", { id: job.id, password });
-    await chrome.storage.session.set({ pendingExtract: { ...rest, id: job.id } });
+    // The window then knows the password is there and doesn't ask for it again.
+    await chrome.storage.session.set({ pendingExtract: { ...rest, id: job.id, ...(password ? { passwordSent: true } : {}) } });
     await openLinkUnzipWindow("&start=1");
     return;
   }
@@ -531,8 +548,9 @@ function render() {
   const job = currentJob();
   // The rating line is decided just after the job is done, and an earlier unfinished run just
   // after the index is read: either redraws the view. So does knowing whether every site is
-  // allowed, which comes just after a network error.
-  const sig = job ? `${job.id}:${job.phase}${job.askRate ? ":rate" : ""}${job.earlier > 0 ? ":earlier" : ""}${job.caught ? ":caught" : ""}${job.allSites != null ? `:${job.allSites}` : ""}` : "pick";
+  // allowed, which comes just after a network error. An error can follow another one with no
+  // other phase in between: its code is part of the key.
+  const sig = job ? `${job.id}:${job.phase}${job.phase === "error" ? `:${job.error?.code}:${job.failedWhile}` : ""}${job.askRate ? ":rate" : ""}${job.earlier > 0 ? ":earlier" : ""}${job.caught ? ":caught" : ""}${job.allSites != null ? `:${job.allSites}` : ""}` : "pick";
   if (sig === drawn) {
     if (updater && job) updater(job);
     return;
@@ -548,6 +566,8 @@ function render() {
   setStatus(statusText(job));
   const views = { inspecting: inspectingView, ready: readyView, extracting: extractingView, done: doneView, cancelled: cancelledView };
   if (!job) pickView();
+  // A .tar.gz or .gz: not an error, the choice of how to read it.
+  else if (job.phase === "error" && job.error?.code === "one_pass") onePassView(job);
   else (views[job.phase] || errorView)(job);
   // After an update: what it added, on top until dismissed.
   const card = newsCard();
@@ -632,22 +652,26 @@ function renderChip() {
 // Starting
 // ---------------------------------------------------------------------------------------
 
-async function start(url, pageUrl = "") {
-  await send("inspect", { url, pageUrl });
+async function start(url, pageUrl = "", more = {}) {
+  await send("inspect", { url, pageUrl, ...more });
 }
 
-async function findZipLinks() {
+/**
+ * The archives linked from the page in the active tab, one row each: the parts of an archive in
+ * several files make one row (names.js), opened at the right part with every part's link.
+ */
+async function findArchiveLinks() {
   if (document.body.classList.contains("window-mode")) return [];
   const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (!tab?.id || !/^https?:/i.test(tab.url || "")) return [];
   const found = [];
-  if (/\.zip$/i.test(new URL(tab.url).pathname)) {
-    found.push({ href: tab.url, text: t("This tab"), pageUrl: "" });
-  }
+  if (isArchiveUrl(tab.url)) found.push({ href: tab.url, text: t("This tab"), pageUrl: "" });
   try {
     const [{ result } = {}] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: () => {
+      args: [ARCHIVE_PATTERN],
+      func: (pattern) => {
+        const archive = new RegExp(pattern, "i");
         const seen = new Map();
         for (const a of document.querySelectorAll("a[href]")) {
           let u;
@@ -656,10 +680,11 @@ async function findZipLinks() {
           } catch {
             continue;
           }
-          if (!/^https?:$/.test(u.protocol) || !/\.zip$/i.test(u.pathname)) continue;
+          if (!/^https?:$/.test(u.protocol) || !archive.test(u.pathname)) continue;
           if (seen.has(u.href)) continue;
           seen.set(u.href, (a.textContent || "").replace(/\s+/g, " ").trim().slice(0, 70));
-          if (seen.size >= 8) break;
+          // Parts count too: enough for a few archives in many parts.
+          if (seen.size >= 400) break;
         }
         return [...seen].map(([href, text]) => ({ href, text }));
       },
@@ -668,7 +693,8 @@ async function findZipLinks() {
   } catch {
     // Pages Chrome does not let extensions read (chrome://, the Web Store): no suggestions.
   }
-  return found.filter((l, i) => found.findIndex((o) => o.href === l.href) === i);
+  const rows = archiveRows(found.filter((l, i) => found.findIndex((o) => o.href === l.href) === i));
+  return rows.slice(0, 8).map((r) => ({ ...r, pageUrl: found.find((l) => l.href === r.href)?.pageUrl ?? tab.url }));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -743,23 +769,24 @@ function pickView() {
       if (box && drawn === "pick") list.before(box);
     });
   }
-  findZipLinks().then((links) => {
+  findArchiveLinks().then((links) => {
     if (!links.length || drawn !== "pick") return;
     list.hidden = false;
     // Under the logo: how many were found, and a way to the list.
     const line = document.getElementById("job-line");
     line.hidden = false;
     line.replaceChildren(
-      h("button", { type: "button", class: "page-pill", onclick: () => list.querySelector(".link-item")?.focus() }, tn("{count} zip on this page", "{count} zips on this page", links.length)),
+      h("button", { type: "button", class: "page-pill", onclick: () => list.querySelector(".link-item")?.focus() }, tn("{count} archive on this page", "{count} archives on this page", links.length)),
     );
     list.append(
-      h("h2", {}, t("ZIP links on this page")),
+      h("h2", {}, t("Archives on this page")),
       ...links.map((l) =>
         h(
           "button",
-          { class: "link-item", onclick: () => start(l.href, l.pageUrl) },
-          h("span", { class: "l1" }, safeName(l.text || fileNameFromUrl(l.href))),
-          h("span", { class: "l2" }, `${hostOf(l.href)} · ${safeName(fileNameFromUrl(l.href))}`),
+          { class: "link-item", onclick: () => start(l.href, l.pageUrl, l.count ? { parts: l.parts, split: l.split, name: l.name } : {}) },
+          h("span", { class: "l1" }, safeName(l.count ? l.name : l.text || fileNameFromUrl(l.href))),
+          // An archive in parts: how many, and that they open as one.
+          h("span", { class: "l2" }, l.count ? `${hostOf(l.href)} · ${tn("{count} part, opened as one", "{count} parts, opened as one", l.count)}` : `${hostOf(l.href)} · ${safeName(fileNameFromUrl(l.href))}`),
         ),
       ),
     );
@@ -770,8 +797,11 @@ function dismissBtn(label = t("Close")) {
   return h("button", { class: "btn", onclick: () => send("dismiss", { id: st.current }) }, label);
 }
 
+/** Archive names that aren't zips (split ones are named without their part number). */
+const NOT_ZIP = /\.(7z|rar|tar|tgz|gz|iso)$/i;
+
 function inspectingView(job) {
-  const note = h("p", { class: "muted small" }, t("Only the end of the file is fetched, not the whole zip."));
+  const note = h("p", { class: "muted small" }, job.scanned ? t("The whole file is read once to list what is inside.") : t("Only the end of the file is fetched, not the whole zip."));
   // A big index (COCO's is about 12 MB) shows how far it got.
   const fill = h("div", {});
   const bar = h("div", { class: "progress-bar", role: "progressbar", "aria-label": t("Reading the index"), "aria-valuemin": "0", "aria-valuemax": "100", hidden: true }, fill);
@@ -781,7 +811,7 @@ function inspectingView(job) {
         "div",
         { class: "row" },
         h("div", { class: "spinner" }),
-        h("div", {}, h("h1", {}, t("Reading the index...")), note),
+        h("div", {}, h("h1", {}, job.scanned ? t("Reading the file list...") : t("Reading the index...")), note),
       ),
       bar,
       h("div", { class: "file-head" }, h("span", { class: "name" }, safeName(job.name)), h("span", { class: "meta" }, hostOf(job.url))),
@@ -796,7 +826,13 @@ function inspectingView(job) {
     bar.hidden = false;
     fill.style.width = `${pct}%`;
     bar.setAttribute("aria-valuenow", String(pct));
-    note.textContent = t("The zip's index: {received} of {total}. Only the index is fetched, not the whole zip.", { received: humanBytes(p.received), total: humanBytes(p.total) });
+    // Only a zip has an index at its end: RAR, 7z, tar and the rest are read from the start.
+    const read = t("{received} of {total} read.", { received: humanBytes(p.received), total: humanBytes(p.total) });
+    note.textContent = job.scanned
+      ? `${read} ${tn("{count} file so far.", "{count} files so far.", p.files || 0)}`
+      : NOT_ZIP.test(job.name || "")
+        ? read
+        : t("The zip's index: {received} of {total}. Only the index is fetched, not the whole zip.", { received: humanBytes(p.received), total: humanBytes(p.total) });
   };
   updater(job);
 }
@@ -826,10 +862,15 @@ function caughtNotice(job) {
  * opens into the full comparison. It opens by itself when the files don't fit; `open` keeps what
  * the user chose for this zip.
  */
+const isZip = (r) => !r?.format || r.format === "zip";
+
 function costSection(r, m = null, { open = null, onToggle = () => {} } = {}) {
   const write = m ? m.extracted : r.linkunzip_needs;
   const normal = m ? r.archive_size + m.extracted : r.normal_needs;
   const download = m ? m.compressed : r.compressed;
+  const blocks = m ? m.blocks : r.blocks;
+  // A 7z block's share is a guess (see blockLines): the most is the whole block.
+  const most = (blocks || []).reduce((sum, b) => (b.guess ? sum + b.packed - b.need : sum), download);
   const fitsHere = m ? (r.free == null ? null : m.extracted <= r.free) : r.linkunzip_fits;
   const whole = Math.max(normal, 1);
   const files = Math.min(100, (write / whole) * 100);
@@ -858,15 +899,39 @@ function costSection(r, m = null, { open = null, onToggle = () => {} } = {}) {
       "div",
       { class: "stats2" },
       h("span", { class: "files" }, h("i"), `${t("Files to write:")} `, h("b", { class: "cmp-total" }, humanBytes(write))),
-      h("span", { class: "zip" }, h("i"), `${t("Zip, never saved:")} `, h("b", {}, humanBytes(r.archive_size))),
-      h("span", {}, `${t("Zip on disk:")} `, h("b", {}, humanBytes(0))),
-      h("span", {}, `${t("To download:")} `, h("b", {}, `~${humanBytes(download)}`)),
+      h("span", { class: "zip" }, h("i"), `${isZip(r) ? t("Zip, never saved:") : t("Archive, never saved:")} `, h("b", {}, humanBytes(r.archive_size))),
+      h("span", {}, `${isZip(r) ? t("Zip on disk:") : t("Archive on disk:")} `, h("b", {}, humanBytes(0))),
+      h("span", {}, `${t("To download:")} `, h("b", {}, `~${humanBytes(download)}`), most > download ? ` ${t("(up to {size})", { size: humanBytes(most) })}` : null),
       h("span", {}, `${t("Normal download:")} `, h("b", { class: "cmp-total" }, humanBytes(normal))),
       r.free == null ? null : h("span", {}, `${t("Free space:")} `, h("b", {}, humanBytes(r.free)), room),
     ),
   );
+  if (blocks?.length) box.append(blockLines(r, blocks));
   box.addEventListener("toggle", () => onToggle(box.open));
   return box;
+}
+
+/**
+ * 7z and RAR archives packed in solid blocks, and a .tar.gz: a block is read from its start up
+ * to the last picked file in it, so each block says how much of it the pick costs.
+ */
+function blockLines(r, blocks) {
+  const SHOWN = 4;
+  return h(
+    "div",
+    { class: "blocks" },
+    h("p", { class: "muted small" }, r.mode === "one_pass" ? t("A .tar.gz is read from its first byte up to the last file you pick.") : t("This archive is packed in blocks that can only be read from their start.")),
+    ...blocks.slice(0, SHOWN).map((b) =>
+      h(
+        "p",
+        { class: "block-line" },
+        h("b", {}, t("Block of {size}", { size: humanBytes(b.packed) })),
+        h("span", { class: "muted" }, tn("about {size} of it to reach your {count} file", "about {size} of it to reach your {count} files", b.files, { size: humanBytes(b.need) })),
+      ),
+    ),
+    blocks.length > SHOWN ? h("p", { class: "muted small" }, tn("and {count} more block", "and {count} more blocks", blocks.length - SHOWN)) : null,
+    blocks.some((b) => b.guess) ? h("p", { class: "muted small" }, t("In a 7z this is a guess: it can be more when similar files are packed together, up to the whole block.")) : null,
+  );
 }
 
 function readyView(job) {
@@ -895,7 +960,7 @@ function readyView(job) {
     // Sent here from the toolbar popup, and Chrome still has to ask something: one click.
     if (windowMode && pendingFor(job) && !noPicker(d.target)) return d.target ? t("Allow and start extraction") : t("Choose folder and start");
     const some = Boolean(d.include.trim()) || (selection && !selection.all);
-    const verb = some ? t("Start Filtered Extraction") : t("Start Extraction");
+    const verb = asZipRequest(job, d).asZip ? t("Save as one zip") : some ? t("Start Filtered Extraction") : t("Start Extraction");
     if (nothing() || d.include.trim()) return verb;
     const m = selection?.measured || (!selection || selection.all ? { files: r.files, extracted: r.extracted } : null);
     return m ? t("{action} ({files}, {size})", { action: verb, files: files(m.files), size: humanBytes(m.extracted) }) : verb;
@@ -937,13 +1002,18 @@ function readyView(job) {
   };
   // Password-protected files: one field for the zip's password, asked before anything starts.
   const locked = r.encrypted > 0 ? passwordField(job, r.encrypted === r.files ? t("This zip is password-protected.") : tn("{count} of its files is password-protected.", "{count} of its files are password-protected.", r.encrypted)) : null;
+  // A scanned .tar.gz is read from its first byte again, up to the last picked file.
+  const onePass = r.mode === "one_pass";
+  const zipOut = asZipField(job, d, () => updateGo());
   const request = (resume = false) => ({
     include: d.include.split(",").map((s) => s.trim()).filter(Boolean),
     select: selection?.select,
-    connections: settings.connections,
+    connections: onePass ? 1 : settings.connections,
     force: !fitsNow() && d.force,
     resume,
     password: typedPasswords.get(job.id) || undefined,
+    ...(onePass ? { stream: true, format: r.format } : {}),
+    ...asZipRequest(job, d),
   });
   const extractNow = async (resume) => {
     problem.hidden = true;
@@ -1096,7 +1166,7 @@ function readyView(job) {
       ? null
       : job.caught?.downloadId != null
         ? h("button", { class: "btn", onclick: () => send("continueDownload", { id: job.id }) }, t("Continue Download"))
-        : h("button", { class: "btn", onclick: () => send("downloadNormally", { url: job.url }) }, t("Download Normal ZIP (Fallback)")),
+        : h("button", { class: "btn", onclick: () => send("downloadNormally", { url: job.url }) }, isZip(r) ? t("Download Normal ZIP (Fallback)") : t("Download normally")),
     h("button", { class: "btn cancel", onclick: () => send("dismiss", { id: job.id }) }, t("Cancel")),
   ]);
   bar.prepend(...[force, slow, problem].filter(Boolean));
@@ -1119,8 +1189,135 @@ function readyView(job) {
         updateGo();
       },
     }),
+    zipOut,
     bar,
   );
+}
+
+/** The name of the one zip the picked files go into: next to where the folder would be. */
+const outputZipName = (job) => `${folderNameFor(job.name || "")}-picked.zip`;
+
+/** `{asZip: {name}}` for the request when "Save as one zip" is ticked (the browser engine only). */
+const asZipRequest = (job, d) => (d.asZip && engineFor(job, settings, st.helperInfo).via === "engine" ? { asZip: { name: outputZipName(job) } } : {});
+
+/**
+ * "Save as one zip": the picked files go into one new zip instead of a folder of files. Not
+ * offered when the Windows helper extracts this job (it writes files only).
+ */
+function asZipField(job, d, onChange) {
+  if (engineFor(job, settings, st.helperInfo).via !== "engine") return null;
+  return h(
+    "label",
+    { class: "check as-zip" },
+    h("input", {
+      type: "checkbox",
+      checked: Boolean(d.asZip),
+      onchange: (e) => {
+        d.asZip = e.target.checked;
+        saveDrafts();
+        onChange();
+      },
+    }),
+    h("span", {}, t("Save as one zip"), h("small", {}, t("The picked files go into one new zip, {name}, and the rest is left out.", { name: outputZipName(job) }))),
+  );
+}
+
+/**
+ * A .tar.gz or a .gz has no list at its start: it can only be read from its first byte. A .tar.gz
+ * offers three ways (everything, files matching a pattern, the file list first); a .gz holds one
+ * file, which is extracted in one pass.
+ */
+function onePassView(job) {
+  const info = job.error.info || {};
+  const d = draftFor(job);
+  const problem = h("p", { class: "notice bad", hidden: true });
+  const size = humanBytes(info.size);
+  const tarGz = info.format === "tar.gz";
+  const pattern = h("input", { type: "text", id: `pattern-${job.id}`, value: d.include || "", placeholder: "*.json, images/*", spellcheck: "false" });
+  pattern.addEventListener("input", () => {
+    d.include = pattern.value;
+    saveDrafts();
+  });
+  const patternRow = h("div", { class: "pattern-row" }, h("label", { for: pattern.id }, t("Only files matching")), pattern);
+  const ways = [
+    ["all", t("Extract everything"), t("{size} read once", { size })],
+    ["pattern", t("Extract files matching a pattern"), t("{size} read once, only the matches written", { size })],
+    ["list", t("Show the file list first"), t("{size} read to list it, then again up to the last file you pick", { size })],
+  ];
+  let way = ways.some(([k]) => k === d.way) ? d.way : "all";
+  const go = h("button", { class: "btn primary" });
+  const zipOut = asZipField(job, d, () => {});
+  const sync = () => {
+    patternRow.hidden = way !== "pattern";
+    go.textContent = way === "list" ? t("Show the list") : t("Extract");
+    if (zipOut) zipOut.hidden = way === "list";
+  };
+  const choices = tarGz
+    ? h(
+        "div",
+        { class: "ways-pick", role: "radiogroup", "aria-label": t("How to read it") },
+        ...ways.map(([key, title, cost]) =>
+          h(
+            "label",
+            { class: "way-row" },
+            h("input", {
+              type: "radio",
+              name: `way-${job.id}`,
+              value: key,
+              checked: key === way,
+              onchange: () => {
+                way = d.way = key;
+                saveDrafts();
+                sync();
+              },
+            }),
+            h("span", {}, h("b", {}, title), h("small", {}, cost)),
+          ),
+        ),
+      )
+    : null;
+  go.addEventListener("click", async () => {
+    problem.hidden = true;
+    if (way === "list" && tarGz) {
+      const res = await sendOnce(go, "scan", { id: job.id });
+      if (res && !res.ok) showProblem(problem, res.error);
+      return;
+    }
+    const include = tarGz && way === "pattern" ? d.include.split(",").map((x) => x.trim()).filter(Boolean) : [];
+    if (tarGz && way === "pattern" && !include.length) {
+      showProblem(problem, t("Type a pattern first, like *.json or images/*."));
+      pattern.focus();
+      return;
+    }
+    await startExtraction(job, d, { include, connections: 1, stream: true, format: info.format, password: typedPasswords.get(job.id) || undefined, ...asZipRequest(job, d) }, problem);
+  });
+  sync();
+  const name = info.name ? safeName(info.name) : safeName(job.name);
+  show(
+    panel(
+      h("div", { class: "file-head" }, h("span", { class: "name" }, safeName(job.name)), h("span", { class: "meta" }, t("{size} compressed", { size }))),
+      h(
+        "p",
+        { class: "muted" },
+        tarGz
+          ? t("A .tar.gz has no file list at its start, so LinkUnzip reads it from the beginning.")
+          : t("A .gz holds one compressed file, {name}. LinkUnzip reads it once from the start ({size}) and writes it into the folder.", { name, size }),
+      ),
+      choices,
+      tarGz ? patternRow : null,
+      caughtNotice(job),
+      folderField(t("Extract into"), d, job, { compact: true }),
+      zipOut,
+    ),
+    actionBar([
+      go,
+      job.caught?.downloadId != null
+        ? h("button", { class: "btn", onclick: () => send("continueDownload", { id: job.id }) }, t("Continue Download"))
+        : h("button", { class: "btn", onclick: () => send("downloadNormally", { url: job.url }) }, t("Download normally")),
+      dismissBtn(t("Cancel")),
+    ], []),
+  );
+  view.querySelector(".actions")?.prepend(problem);
 }
 
 function extractingView(job) {
@@ -1212,6 +1409,16 @@ function extractingView(job) {
   updater(job);
 }
 
+/**
+ * How the files were checked: by CRC-32, or by their size only where the archive keeps no
+ * checksums (tar, ISO, some 7z files).
+ */
+function checkedHow(r) {
+  if (r.crc_checked == null || !r.size_checked) return t("(size and CRC-32 checked)");
+  if (!r.crc_checked) return t("(sizes checked: this archive keeps no checksums)");
+  return t("({crc} by size and CRC-32, {size} by size only)", { crc: num(r.crc_checked), size: num(r.size_checked) });
+}
+
 function doneView(job) {
   const r = job.result;
   const saved = r.normal_needs - r.extracted_bytes;
@@ -1227,19 +1434,38 @@ function doneView(job) {
     panel(
       job.askRate ? rateLine(job) : null,
       h("div", { class: "hero" }, h("div", { class: "tick", "aria-hidden": "true" }, "✓"), h("h1", {}, t("Extracted {files}", { files: files(r.files) })), h("p", { class: "muted" }, t("in {time} · {size} written", { time: humanDuration(r.elapsed_ms), size: humanBytes(r.extracted_bytes) }))),
-      verified ? h("p", { class: "verified" }, verified, h("span", { class: "muted small" }, ` ${t("(size and CRC-32 checked)")}`)) : null,
+      verified ? h("p", { class: "verified" }, verified, h("span", { class: "muted small" }, ` ${checkedHow(r)}`)) : null,
       r.skipped_existing > 0
         ? h("p", { class: "muted small" }, r.skipped_bytes ? t("Skipped {files} already in the folder ({size}, not downloaded again).", { files: files(r.skipped_existing), size: humanBytes(r.skipped_bytes) }) : t("Skipped {files} already in the folder.", { files: files(r.skipped_existing) }))
         : null,
-      h("div", { class: "zero-line" }, h("span", {}, t("Zip stored on disk")), h("b", {}, humanBytes(r.zip_bytes_on_disk))),
+      h("div", { class: "zero-line" }, h("span", {}, isZip(job.report || r) ? t("Zip stored on disk") : t("Archive stored on disk")), h("b", {}, humanBytes(r.zip_bytes_on_disk))),
       h("dl", { class: "kv" },
         h("dt", {}, t("Downloaded")), h("dd", {}, r.stream ? t("{size} in one pass", { size: humanBytes(r.downloaded_bytes) }) : tn("{size} in {count} request", "{size} in {count} requests", r.requests, { size: humanBytes(r.downloaded_bytes) })),
-        r.index_bytes > 0 ? h("dt", {}, t("of which the zip's index")) : null, r.index_bytes > 0 ? h("dd", {}, humanBytes(r.index_bytes)) : null,
+        r.index_bytes > 0 ? h("dt", {}, isZip(job.report || r) ? t("of which the zip's index") : t("of which the archive's index")) : null, r.index_bytes > 0 ? h("dd", {}, humanBytes(r.index_bytes)) : null,
         h("dt", {}, t("A normal download needs")), h("dd", {}, humanBytes(r.normal_needs)),
         h("dt", {}, t("Disk space saved")), h("dd", { class: "accent" }, humanBytes(saved)),
         r.retries ? h("dt", {}, t("Network retries")) : null, r.retries ? h("dd", {}, num(r.retries)) : null,
         r.renamed ? h("dt", {}, intoDownloads ? t("Renamed for {browser}") : t("Renamed to safe names")) : null, r.renamed ? h("dd", {}, files(r.renamed)) : null,
+        r.output_zip_bytes != null ? h("dt", {}, t("Saved as one zip")) : null, r.output_zip_bytes != null ? h("dd", {}, humanBytes(r.output_zip_bytes)) : null,
       ),
+      // Programs among the files: said before anyone opens one.
+      r.programs > 0
+        ? h("p", { class: "notice" }, tn(
+            "{count} of the files is a program ({types}). Open it only if you trust where it came from.",
+            "{count} of the files are programs ({types}). Open them only if you trust where they came from.",
+            r.programs,
+            { types: (r.program_types || []).map((x) => `.${x}`).join(", ") },
+          ))
+        : null,
+      // Links and the like: listed in the archive, never written.
+      r.left_out > 0
+        ? h("p", { class: "muted small" }, tn(
+            "Left out {count} entry that isn't a plain file: {names}",
+            "Left out {count} entries that aren't plain files: {names}",
+            r.left_out,
+            { names: `${(r.left_out_sample || []).map(safeName).join(", ")}${r.left_out > (r.left_out_sample || []).length ? ", ..." : ""}` },
+          ))
+        : null,
       r.renamed && r.renamed_sample?.length
         ? h("p", { class: "muted small" }, `${intoDownloads ? t("{browser}'s downloads don't take some names, like .gitignore or names with ~, so they got a _:") : t("Names that Windows can't store got a _, so the files open on any computer:")} ${r.renamed_sample.map(([from, to]) => t("{from} became {to}", { from: safeName(from), to: safeName(to) })).join(", ")}${r.renamed > r.renamed_sample.length ? ", ..." : ""}`)
         : null,
@@ -1345,8 +1571,8 @@ function handoverNotice(job, d, button) {
 
 /** The last extraction's settings, to run it again (Resume, Extract here). */
 function extractAgain(job) {
-  const { include, select, connections, force, stream } = job.lastExtract || {};
-  return { include, select, connections, force, stream };
+  const { include, select, connections, force, stream, format, asZip } = job.lastExtract || {};
+  return { include, select, connections, force, stream, format, asZip };
 }
 
 function cancelledView(job) {
@@ -1395,18 +1621,15 @@ function scrubUrls(text) {
 /** Browser name and version, and the OS, as precisely as Chrome tells extensions. */
 async function browserAndOs() {
   try {
-    const v = await navigator.userAgentData.getHighEntropyValues(["fullVersionList", "platformVersion"]);
-    const brands = v.fullVersionList || [];
-    const brand = brands.find((b) => !/not.?a.?brand|chromium/i.test(b.brand)) || brands.find((b) => /chromium/i.test(b.brand));
+    // Major versions and the OS by name only: build numbers narrow people down and say little.
+    const v = await navigator.userAgentData.getHighEntropyValues(["platformVersion"]);
+    const brand = v.brands.find((b) => !/not.?a.?brand|chromium/i.test(b.brand)) || v.brands.find((b) => /chromium/i.test(b.brand));
     let os = v.platform || "unknown";
-    if (os === "Windows") {
-      // Chrome reports Windows 11 as platform version 13 and up.
-      const major = parseInt(v.platformVersion, 10);
-      os = `${major >= 13 ? "Windows 11" : major > 0 ? "Windows 10" : "Windows"} (${v.platformVersion})`;
-    }
-    return { browser: brand ? `${brand.brand} ${brand.version}` : navigator.userAgent, os };
+    // Chrome reports Windows 11 as platform version 13 and up.
+    if (os === "Windows") os = parseInt(v.platformVersion, 10) >= 13 ? "Windows 11" : "Windows 10";
+    return { browser: brand ? `${brand.brand} ${brand.version}` : "unknown", os };
   } catch {
-    return { browser: navigator.userAgent, os: st.engineInfo?.os || "unknown" };
+    return { browser: "unknown", os: st.engineInfo?.os || "unknown" };
   }
 }
 
@@ -1450,19 +1673,13 @@ function copyDetailsBtn(job, e, cls) {
   return btn;
 }
 
-const NEW_ISSUE_URL = "https://github.com/CincaAlex/LinkUnzip/issues/new";
-
-/** A bug in LinkUnzip: copy the details, then open a new issue where they can be pasted. */
+/** A bug in LinkUnzip: linkunzip.app/report shows the report, and sends it only on Send there. */
 function reportBtn(job, e) {
-  const btn = h("button", { title: t("Copies the details and opens a new issue on GitHub") }, t("Report it"));
+  const btn = h("button", { title: t("Shows the report on linkunzip.app first. Nothing is sent until you click Send there.") }, t("Report it"));
   btn.addEventListener("click", async () => {
-    // Copied first: opening the tab closes the toolbar popup.
-    const copied = await copyDetails(job, e);
-    if (!copied) {
-      btn.textContent = t("Couldn't copy");
-      setTimeout(() => (btn.textContent = t("Report it")), 2000);
-    }
-    chrome.tabs.create({ url: NEW_ISSUE_URL });
+    const { browser, os } = await browserAndOs();
+    const data = reportData(job, e, { version: chrome.runtime.getManifest().version, browser: `${browser} on ${os}`, helper: st.helperInfo?.version });
+    chrome.tabs.create({ url: `${REPORT_URL}#${encodeURIComponent(JSON.stringify(data))}` });
   });
   return btn;
 }
@@ -1511,22 +1728,32 @@ function errorView(job) {
       h("button", {
         onclick: () => {
           const password = typedPasswords.get(job.id);
+          // Typed in the toolbar popup, which handed it to the background before it moved here.
+          if (!password && job.failedWhile !== "inspect" && pendingFor(job)?.passwordSent) {
+            startExtraction(job, d, extractAgain(job), problem);
+            return;
+          }
           if (!password) {
             showProblem(problem, t("Type the password first."));
             document.getElementById(`password-${job.id}`)?.focus();
             return;
           }
+          // A locked file list: read it again with the password.
+          if (job.failedWhile === "inspect") {
+            send("setPassword", { id: job.id, password }).then(() => send("retry", { id: job.id }));
+            return;
+          }
           startExtraction(job, d, { ...extractAgain(job), password }, problem);
         },
-      }, t("Extract")),
+      }, job.failedWhile === "inspect" ? t("Open") : t("Extract")),
     // The same extraction as before, into the folder now in the field.
     extractHere: () =>
       h("button", {
-        onclick: () => (job.lastExtract ? startExtraction(job, d, extractAgain(job), problem) : send("retry", { id: job.id })),
+        onclick: (e) => (job.lastExtract ? startExtraction(job, d, extractAgain(job), problem) : sendOnce(e.currentTarget, "retry", { id: job.id })),
       }, isDownloads(d.target) ? t("Try again") : t("Extract here")),
     chromeSettings: () => h("button", { onclick: () => chrome.tabs.create({ url: browserPage("settings/downloads") }) }, t("Open {browser}'s download settings")),
-    login: () => h("button", { onclick: () => send("useLogin", { id: job.id }) }, t("Use my login on {host}", { host })),
-    retry: () => h("button", { onclick: () => send("retry", { id: job.id }) }, t("Try again")),
+    login: () => h("button", { onclick: (e) => sendOnce(e.currentTarget, "useLogin", { id: job.id }) }, t("Use my login on {host}", { host })),
+    retry: () => h("button", { onclick: (e) => sendOnce(e.currentTarget, "retry", { id: job.id }) }, t("Try again")),
     resume: () => h("button", { onclick: () => startExtraction(job, d, { ...extractAgain(job), resume: true }, problem) }, t("Resume")),
     open: () => (web ? h("button", { onclick: () => chrome.tabs.create({ url: job.url }) }, t("Open link")) : null),
     page: () => h("button", { onclick: () => chrome.tabs.create({ url: job.pageUrl }) }, t("Open the page")),
@@ -1581,23 +1808,29 @@ function setupSettings() {
     loginWhenNeeded: document.getElementById("set-login"),
     loginEverywhere: document.getElementById("set-login-all"),
     catchDownloads: document.getElementById("set-catch"),
+    catchMinBytes: document.getElementById("set-catch-min"),
     rememberRecent: document.getElementById("set-recent"),
     imageGrid: document.getElementById("set-grid"),
     useHelper: document.getElementById("set-helper"),
   };
-  const save = () => {
+  const save = async () => {
+    const helperBefore = settings.useHelper;
     settings = {
       ...settings,
       connections: Math.min(16, Math.max(1, Number(fields.connections.value) || 4)),
       loginWhenNeeded: fields.loginWhenNeeded.checked,
       loginEverywhere: fields.loginEverywhere.checked,
       catchDownloads: fields.catchDownloads.checked,
+      catchMinBytes: Number(fields.catchMinBytes.value) || 0,
       rememberRecent: fields.rememberRecent.checked,
       imageGrid: fields.imageGrid.checked,
       useHelper: fields.useHelper.checked,
     };
-    chrome.storage.local.set({ settings });
+    await chrome.storage.local.set({ settings });
+    showCatchMin();
     showHelper();
+    // Jobs left with the helper's folder go back to the usual one (see folderChanged).
+    if (settings.useHelper !== helperBefore) await send("folderChanged");
     // Where a waiting zip goes, and who extracts it, may have changed.
     drawn = "";
     render();
@@ -1632,6 +1865,12 @@ function setupSettings() {
   fields.loginWhenNeeded.checked = settings.loginWhenNeeded;
   fields.loginEverywhere.checked = settings.loginEverywhere;
   fields.catchDownloads.checked = settings.catchDownloads;
+  // The size floor for caught downloads: in this language's units, shown while catching is on.
+  for (const option of fields.catchMinBytes.options) if (Number(option.value) > 0) option.textContent = humanBytes(Number(option.value));
+  fields.catchMinBytes.value = String(settings.catchMinBytes || 0);
+  if (fields.catchMinBytes.selectedIndex < 0) fields.catchMinBytes.value = "0";
+  const showCatchMin = () => (document.getElementById("set-catch-min-field").hidden = !settings.catchDownloads);
+  showCatchMin();
   fields.rememberRecent.checked = settings.rememberRecent;
   fields.imageGrid.checked = settings.imageGrid;
   fields.useHelper.checked = settings.useHelper;
@@ -1760,7 +1999,8 @@ if (windowMode && query.has("start") && handedOver) {
     if (await folderReady(d)) {
       await chrome.storage.session.remove("pendingExtract");
       // The job's progress redraws the view.
-      send("extract", { ...handedOver, target: d.target, output: d.output });
+      const { passwordSent, ...request } = handedOver;
+      send("extract", { ...request, target: d.target, output: d.output });
     } else {
       // The view's own button (Start Extraction, Resume, Extract here) does the asking.
       pending = handedOver;

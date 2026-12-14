@@ -8,7 +8,6 @@
 // * Neighbouring files are grouped into spans, so one Range request fetches a whole run of them.
 
 import { coded, failed } from "./errors.js";
-import { LOCAL_FIXED_LEN, isDir, isEncrypted, unsupportedReason } from "./zip.js";
 
 /** Selected entries further apart than this go into separate requests. */
 export const GAP_THRESHOLD = 1 << 20;
@@ -84,7 +83,7 @@ export const sameFolder = (top, folder) => Boolean(top && folder) && top.toLower
  * into (Downloads/blender-4.2 for blender-4.2.zip, which holds blender-4.2/...). Its contents
  * then go straight there instead of into Downloads/blender-4.2/blender-4.2. Null otherwise.
  */
-export function wrappingFolder(entries, folder) {
+export function wrappingFolder(entries, folder, isDir) {
   if (!folder || !entries.length) return null;
   const top = topOf(entries[0].name, isDir(entries[0]));
   if (!sameFolder(top, folder)) return null;
@@ -172,6 +171,38 @@ function marksOf(select) {
  * Which entries to extract: patterns (empty = all) and the file list's selection, either its
  * ticks (`{marks}`, nearest mark wins) or the helper's `{paths, exclude}` (exclude wins).
  */
+// Types that run when opened (programs and scripts), named on the Done screen so the user knows
+// what came out before opening anything.
+const PROGRAM = /\.(exe|msi|bat|cmd|com|scr|pif|ps1|vbs|vbe|wsf|hta|lnk|reg|jar|sh|app|dmg|pkg|deb|rpm|apk|appimage)$/i;
+
+/**
+ * What the Done screen says about the written files: how many were checked against a checksum
+ * and how many by their size only (tar, iso), and how many are programs, with their types.
+ */
+export class Safety {
+  constructor() {
+    this.crc = 0;
+    this.sizeOnly = 0;
+    this.programs = 0;
+    this.types = new Map();
+  }
+
+  add(name, withCrc) {
+    if (withCrc) this.crc += 1;
+    else this.sizeOnly += 1;
+    const m = PROGRAM.exec(name);
+    if (!m) return;
+    this.programs += 1;
+    const ext = m[1].toLowerCase();
+    this.types.set(ext, (this.types.get(ext) || 0) + 1);
+  }
+
+  summary() {
+    const types = [...this.types].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([ext]) => ext);
+    return { crc_checked: this.crc, size_checked: this.sizeOnly, programs: this.programs, program_types: types };
+  }
+}
+
 export class Filter {
   constructor(includes = [], select = null) {
     this.includes = includes.filter(Boolean);
@@ -224,43 +255,28 @@ function unsupportedMessage(list) {
 }
 
 /**
- * `offset -> where that entry's region ends`: the next entry's start, or the central directory.
- * Built once per index (sorted offsets, binary search) and kept on it.
- */
-export function regionEndOf(index) {
-  if (!index.regionEnd) {
-    const offsets = [...new Set([...index.entries.map((e) => e.offset), index.centralDirOffset])].sort((a, b) => a - b);
-    index.regionEnd = (offset) => {
-      let lo = 0;
-      let hi = offsets.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (offsets[mid] <= offset) lo = mid + 1;
-        else hi = mid;
-      }
-      return offsets[lo];
-    };
-  }
-  return index.regionEnd;
-}
-
-/**
  * Select the entries and refuse anything unsafe or unsupported. Returns the files sorted by their
  * position in the archive (each with its safe path and where its region ends), folders to create
- * and every rename.
+ * and every rename. `fmt` is the archive's format (archive.js): it knows folders, unsupported
+ * entries and its own corrupt or hostile cases.
  */
-export function check(index, filter) {
+export function check(index, filter, fmt) {
   const problems = [];
   const unsupported = [];
   const files = [];
   const dirs = [];
   const renames = [];
+  const leftOut = []; // links and the like: listed, not written, not an error
   const taken = new Map(); // lower-cased output path -> entry name
-  const regionEnd = regionEndOf(index);
 
   for (const entry of index.entries) {
     if (!filter.matches(entry.name)) continue;
-    const reason = unsupportedReason(entry);
+    const skip = fmt.leftOut?.(entry);
+    if (skip) {
+      leftOut.push([entry.name, skip]);
+      continue;
+    }
+    const reason = fmt.unsupported(entry);
     if (reason) {
       problems.push(`${entry.name}: ${reason}`);
       unsupported.push([entry.name, reason]);
@@ -275,7 +291,8 @@ export function check(index, filter) {
     }
     if (safe.changed) renames.push([entry.name, safe.path]);
     const key = safe.path.toLowerCase();
-    const keys = isDir(entry) ? [key] : [key, `${key}.part`];
+    const dir = fmt.isDir(entry);
+    const keys = dir ? [key] : [key, `${key}.part`];
     let clash = null;
     for (const k of keys) {
       if (taken.has(k)) clash = taken.get(k);
@@ -285,20 +302,16 @@ export function check(index, filter) {
       problems.push(`${JSON.stringify(entry.name)} and ${JSON.stringify(clash)} would be written to the same file`);
       continue;
     }
-    if (isDir(entry)) {
+    if (dir) {
       dirs.push(safe.parts);
       continue;
     }
-    const end = regionEnd(entry.offset);
-    if (end === undefined || entry.offset + LOCAL_FIXED_LEN + entry.csize > end) {
-      problems.push(`${JSON.stringify(entry.name)}: its data overlaps the next entry (corrupt or hostile archive)`);
+    const placed = fmt.checkFile(index, entry);
+    if (placed.problem) {
+      problems.push(`${JSON.stringify(entry.name)}: ${placed.problem}`);
       continue;
     }
-    if (entry.method === 0 && !isEncrypted(entry) && entry.csize !== entry.usize) {
-      problems.push(`${JSON.stringify(entry.name)}: stored entry whose compressed and uncompressed sizes differ`);
-      continue;
-    }
-    files.push({ entry, parts: safe.parts, path: safe.path, regionEnd: end });
+    files.push({ entry, parts: safe.parts, path: safe.path, regionEnd: placed.regionEnd });
   }
 
   if (problems.length) {
@@ -310,12 +323,8 @@ export function check(index, filter) {
   }
   if (!files.length && !dirs.length) throw failed(filter.nothingSelected());
   files.sort((a, b) => a.entry.offset - b.entry.offset);
-  for (let i = 1; i < files.length; i++) {
-    if (files[i].entry.offset === files[i - 1].entry.offset) {
-      throw failed(`${JSON.stringify(files[i - 1].entry.name)} and ${JSON.stringify(files[i].entry.name)} share the same data in the archive (hostile archive)`);
-    }
-  }
-  return { files, dirs, renames };
+  fmt.checkFiles(files);
+  return { files, dirs, renames, leftOut };
 }
 
 const regionLen = (f) => f.regionEnd - f.entry.offset;

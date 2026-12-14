@@ -15,9 +15,8 @@ import { Inflate } from "../vendor/pako-inflate.js";
 import { crc32 } from "./crc32.js";
 import { checksCrc, parseAesExtra, realMethod } from "./crypto.js";
 import { checkEnd, checkGrowth, decryptorFor, entryChunks } from "./entry.js";
-import { Coded, coded, failed, isTransient, transient } from "./errors.js";
-import { sameFolder, sanitizeEntryName, topOf, withoutTop } from "./plan.js";
-import { ByteReader, RETRY, delayAfter, openWhole, sleep } from "./source.js";
+import { coded, failed, transient } from "./errors.js";
+import { Input, onePass, passEntry } from "./onepass.js";
 import { LOCAL_SIG, METHOD_DEFLATE, METHOD_STORED, decodeName, isDir, isEncrypted, looksLikeHtml, parseCentralDirectory, u64, unsupportedReason, view } from "./zip.js";
 
 const CENTRAL_SIG = 0x02014b50;
@@ -37,70 +36,6 @@ const RATIO_FROM = 1 << 30;
 const MAX_LISTING = 64 << 20;
 
 const u32 = (b, o) => view(b).getUint32(o, true);
-
-/**
- * The response body with look-ahead: ByteReader (so entryChunks reads from it) plus `peek`
- * without consuming and `consume` to move on. The end of the body is noticed, not an error,
- * until something asks for bytes past it.
- */
-class Input extends ByteReader {
-  constructor(body, onBytes) {
-    super(body, 0, onBytes);
-    this.buf = new Uint8Array(0);
-    this.eof = false;
-  }
-
-  get available() {
-    return this.buf.length - this.off;
-  }
-
-  async fill() {
-    let r;
-    try {
-      r = await this.reader.read();
-    } catch (e) {
-      if (e?.name === "AbortError" || e instanceof Coded) throw e;
-      throw transient(`the connection dropped: ${e?.message || e}`);
-    }
-    if (r.done) {
-      this.eof = true;
-      return;
-    }
-    this.count(r.value.length);
-    const rest = this.buf.subarray(this.off);
-    if (!rest.length) this.buf = r.value;
-    else {
-      // A new array: views handed out earlier keep their bytes.
-      const joined = new Uint8Array(rest.length + r.value.length);
-      joined.set(rest);
-      joined.set(r.value, rest.length);
-      this.buf = joined;
-    }
-    this.off = 0;
-  }
-
-  /** Up to `n` upcoming bytes without consuming them (fewer only at the end of the body). */
-  async peek(n) {
-    while (this.available < n && !this.eof) await this.fill();
-    return this.buf.subarray(this.off, this.off + Math.min(n, this.available));
-  }
-
-  consume(n) {
-    this.off += n;
-    this.pos += n;
-  }
-
-  async next(max) {
-    while (!this.available) {
-      if (this.eof) throw transient("the download ended before the end of the archive");
-      await this.fill();
-    }
-    const n = Math.min(max, this.available);
-    const out = this.buf.subarray(this.off, this.off + n);
-    this.consume(n);
-    return out;
-  }
-}
 
 // ------------------------------------------------------------------------------------------
 // Local headers and data descriptors
@@ -333,141 +268,24 @@ function notZip(head, contentType, at) {
   return coded("not_zip", `the response is not a ZIP file (it starts with ${hex})`);
 }
 
-/** Does the folder already hold this file, checked (Resume, entries whose CRC-32 comes first)? */
-async function alreadyThere(sink, parts, entry, signal) {
-  if (sink.isDone) return sink.isDone(parts, entry);
-  if ((await sink.stat?.(parts)) !== entry.usize) return false;
-  let crc = 0;
-  for await (const chunk of sink.read(parts)) {
-    if (signal.aborted) throw signal.reason;
-    crc = crc32(crc, chunk);
-  }
-  return crc === entry.crc;
-}
-
 /**
  * Extract the zip `open()` sends from its first byte (`{body, length, etag, lastModified,
- * contentType}`, see openWhole) into `sink`. Only entries `filter` selects are written.
+ * contentType}`, see openWhole) into `sink`. Only entries `filter` selects are written. At the
+ * end the zip's central directory is compared with what was extracted.
  */
-export async function streamExtract({ url, credentials = "omit", open, sink, filter, resume = false, password = null, signal, onProgress = () => {} }) {
-  open ??= () => openWhole(url, { credentials, signal });
-  const started = Date.now();
-  const stats = { downloaded: 0, extracted: 0, filesDone: 0, retries: 0, requests: 0, length: null, active: "", samples: [] };
-  const state = { done: new Set(), dirs: new Set(), renames: [], skipped: 0, skippedBytes: 0, extractedNames: new Map() };
-  const progress = () => {
-    const now = Date.now();
-    stats.samples.push([now, stats.downloaded]);
-    while (stats.samples.length > 2 && now - stats.samples[0][0] > 4000) stats.samples.shift();
-    const [t0, d0] = stats.samples[0];
-    const rate = now > t0 ? ((stats.downloaded - d0) * 1000) / (now - t0) : 0;
-    const total = stats.length || 0;
-    return {
-      type: "progress",
-      downloaded: stats.downloaded,
-      total_compressed: total,
-      extracted: stats.extracted,
-      total_extracted: 0,
-      files_done: stats.filesDone,
-      total_files: 0,
-      skipped_files: state.skipped,
-      skipped_compressed: 0,
-      skipped_extracted: state.skippedBytes,
-      rate: Math.round(rate),
-      eta_secs: total && rate >= 1 ? Math.round(Math.max(0, total - stats.downloaded) / rate) : null,
-      active: stats.active ? [stats.active] : [],
-      active_count: stats.active ? 1 : 0,
-      retries: stats.retries,
-      requests: stats.requests,
-      zip_on_disk: 0,
-      free: null,
-      elapsed_ms: now - started,
-      stream: true,
-    };
-  };
-
-  let first = null;
-  const timer = setInterval(() => onProgress(progress()), PROGRESS_MS);
-  let listing = null;
-  let ok = false;
-  try {
-    for (let attempt = 1; ; attempt++) {
-      stats.requests += 1;
-      let input = null;
-      try {
-        const d = await open();
-        if (!first) {
-          first = d;
-          stats.length = d.length;
-          const etag = d.etag ? d.etag.trim().replace(/^W\//, "") : null;
-          const key = d.etag || d.lastModified ? [url, d.length ?? "", etag ?? "", d.lastModified ?? ""].join("\n") : null;
-          await sink.begin?.({ key, identity: { v: 1, size: d.length, etag, last_modified: d.lastModified || null }, resume });
-        } else if (changed(first, d)) {
-          d.body?.cancel().catch(() => {});
-          throw failed("the file changed on the server while it was being downloaded");
-        }
-        stats.downloaded = 0; // the file starts over
-        input = new Input(d.body, (n) => (stats.downloaded += n));
-        listing = await pass(input, d.contentType, { sink, filter, resume: resume && attempt === 1, password, signal, stats, state });
-        break;
-      } catch (e) {
-        input?.cancel();
-        if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException("cancelled", "AbortError");
-        if (isTransient(e) && attempt < RETRY.attempts) {
-          stats.retries += 1;
-          await sleep(delayAfter(attempt), signal);
-          continue;
-        }
-        if (e instanceof Coded && isTransient(e)) e.detail = `extracting failed after ${attempt} attempts: ${e.detail || e.message}`;
-        throw e;
-      }
-    }
-    ok = true;
-  } finally {
-    clearInterval(timer);
-    await sink.end?.(ok).catch(() => {});
-  }
-  if (!stats.filesDone && !state.skipped && !state.dirs.size) throw failed(filter.nothingSelected());
-  onProgress(progress());
-
-  const differs = listing ? compareListing(listing, state.extractedNames) : null;
-  return {
-    files: stats.filesDone,
-    dirs: state.dirs.size,
-    extracted_bytes: stats.extracted,
-    downloaded_bytes: stats.downloaded,
-    index_bytes: 0,
-    verified_files: stats.filesDone + state.skipped,
-    skipped_existing: state.skipped,
-    skipped_bytes: state.skippedBytes,
-    archive_size: stats.length ?? stats.downloaded,
-    normal_needs: (stats.length ?? stats.downloaded) + stats.extracted + state.skippedBytes,
-    elapsed_ms: Date.now() - started,
-    retries: stats.retries,
-    requests: stats.requests,
-    zip_bytes_on_disk: 0,
-    renamed: state.renames.length + sink.renames.length,
-    renamed_sample: [...state.renames, ...sink.renames].slice(0, 3),
-    held: sink.held?.length || 0,
-    held_sample: (sink.held || []).slice(0, 5),
-    held_ids: (sink.held || []).slice(0, 1000).map((f) => f.id),
-    listing_checked: Boolean(differs),
-    listing_differs: differs?.length || 0,
-    listing_differs_sample: (differs || []).slice(0, 5),
-    stream: true,
-  };
-}
-
-/** A restarted download must be the same file, or skipping "finished" entries would mix two versions. */
-function changed(a, b) {
-  const strip = (e) => e.trim().replace(/^W\//, "");
-  if (a.etag && b.etag) return strip(a.etag) !== strip(b.etag);
-  if (a.lastModified && b.lastModified) return a.lastModified !== b.lastModified;
-  return a.length != null && b.length != null && a.length !== b.length;
+export function streamExtract(opts) {
+  return onePass({
+    ...opts,
+    read: pass,
+    finish: (listing, state) => {
+      const differs = listing ? compareListing(listing, state.extractedNames) : null;
+      return { listing_checked: Boolean(differs), listing_differs: differs?.length || 0, listing_differs_sample: (differs || []).slice(0, 5) };
+    },
+  });
 }
 
 /** One pass: entry after entry until the central directory starts; then that directory. */
 async function pass(input, contentType, ctx) {
-  const taken = new Map();
   for (;;) {
     if (ctx.signal.aborted) throw ctx.signal.reason;
     const head = await input.peek(4);
@@ -477,7 +295,7 @@ async function pass(input, contentType, ctx) {
     }
     const sig = u32(head, 0);
     if (sig === LOCAL_SIG) {
-      await entry(input, ctx, taken);
+      await entry(input, ctx);
       continue;
     }
     if (sig === CENTRAL_SIG || sig === EOCD_SIG || sig === ZIP64_EOCD_SIG) return readListing(input).catch(() => null);
@@ -485,79 +303,13 @@ async function pass(input, contentType, ctx) {
   }
 }
 
-async function entry(input, ctx, taken) {
-  const { sink, filter, stats, state, signal } = ctx;
+async function entry(input, ctx) {
   const h = await readHeader(input);
-  const { entry: e } = h;
-  const opts = { password: ctx.password, signal };
-  // The zip's own top folder (see wrappingFolder), decided on the first entry: the rest hasn't
-  // come yet. An entry that turns out to be outside it keeps its whole path.
-  if (state.top === undefined) {
-    const top = topOf(e.name, isDir(e));
-    state.top = sameFolder(top, sink.folder) && !(await sink.holdsOnly?.(top).catch(() => false)) ? top : null;
-  }
-  if (!filter.matches(e.name)) return readData(input, h, null, opts);
-
+  const e = h.entry;
+  const opts = { password: ctx.password, signal: ctx.signal };
   // An encrypted stored entry whose size comes after it: its end can't be searched for.
   const why = unsupportedReason(e) || (isEncrypted(e) && !h.known && realMethod(e) === METHOD_STORED ? "encrypted, with its size only after the data" : null);
-  if (why) {
-    throw coded("unsupported_entries", `1 of the selected files can't be extracted by LinkUnzip: ${e.name} (${why}). Leave it out and try again.`, { detail: `${e.name}: ${why}` });
-  }
-  let safe;
-  try {
-    safe = sanitizeEntryName(e.name);
-  } catch (err) {
-    throw failed(`${JSON.stringify(e.name)}: unsafe path, ${err.message}`);
-  }
-  if (state.top && topOf(e.name, isDir(e)) === state.top) {
-    if (safe.parts.length === 1) return readData(input, h, null, opts); // the top folder itself
-    const parts = withoutTop(safe.parts);
-    safe = { parts: [...parts], path: parts.join("/"), changed: safe.changed || parts.renamed };
-  }
-  const key = safe.path.toLowerCase();
-  if (safe.changed && !state.renames.some(([from]) => from === e.name)) state.renames.push([e.name, safe.path]);
-  for (const k of isDir(e) ? [key] : [key, `${key}.part`]) {
-    const other = taken.get(k);
-    if (other != null) throw failed(`${JSON.stringify(e.name)} and ${JSON.stringify(other)} would be written to the same file`);
-    taken.set(k, e.name);
-  }
-
-  if (isDir(e)) {
-    if (!state.dirs.has(key)) await sink.mkdir(safe.parts);
-    state.dirs.add(key);
-    return readData(input, h, null, opts);
-  }
-  if (state.done.has(key)) return readData(input, h, null, opts); // finished before the connection dropped
-  if (ctx.resume && h.known && !h.descriptor && (await alreadyThere(sink, safe.parts, e, signal).catch(() => false))) {
-    state.done.add(key);
-    state.skipped += 1;
-    state.skippedBytes += e.usize;
-    return readData(input, h, null, opts);
-  }
-
-  stats.active = e.name;
-  const out = await sink.create(safe.parts, e);
-  let written = 0;
-  try {
-    const r = await readData(input, h, async (chunk) => {
-      await out.write(chunk);
-      written += chunk.length;
-      stats.extracted += chunk.length;
-    }, opts);
-    // The size and CRC-32 may only have come after the data: the record for Resume gets them.
-    const finished = { parts: safe.parts, path: safe.path, entry: { ...e, usize: r.written, crc: r.crc } };
-    await out.close();
-    sink.finished?.(finished);
-    stats.filesDone += 1;
-    state.done.add(key);
-    state.extractedNames.set(e.name, { usize: r.written, crc: r.crc });
-  } catch (err) {
-    stats.extracted -= written;
-    await out.abort();
-    throw err;
-  } finally {
-    stats.active = "";
-  }
+  return passEntry(ctx, e, { dir: isDir(e), why, checkable: h.known && !h.descriptor, read: (write) => readData(input, h, write, opts) });
 }
 
 /** The central directory right after the entries, parsed (null when it's too big to compare). */

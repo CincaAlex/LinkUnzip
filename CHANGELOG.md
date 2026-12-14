@@ -7,6 +7,79 @@ keeps its older version until the next full release.
 
 ## Unreleased
 
+Planned as 1.5.0 (extension only).
+
+### Added
+- **7z, RAR, tar and ISO from a link.** The file list, the Cost Analysis, previews, ticks and
+  Resume work as for a zip:
+  - 7z: LZMA, LZMA2, PPMd, BZip2 and Deflate, with the BCJ and BCJ2 filters, and AES-256
+    passwords, also when the file list itself is locked. Other methods (Zstandard, for one) are
+    listed with the reason and skipped.
+  - RAR: RAR5 and RAR4 (WinRAR 3 and 4), with passwords (also a locked file list) and
+    self-extracting .exe files.
+  - Tar: ustar, GNU and pax, read file by file with Range requests. A tar keeps no checksums, so
+    its files are checked by their size, and the Done screen says so.
+  - ISO: ISO 9660 with Joliet names. An image that keeps its files in UDF gets a message saying so.
+  - Links, devices and the like inside an archive are listed and left out; the Done screen names them.
+- **.tar.gz and .gz.** They have no file list at their start, so they are read once from the start.
+  For a .tar.gz the popup offers three ways: extract everything, extract the files matching a
+  pattern, or *Show the file list first* (one read to list it, then a second one that stops after
+  the last picked file). A .gz is one file, extracted in one pass.
+- **Solid 7z and RAR archives:** the Cost Analysis shows each block that has to be read from its
+  start, and how much of it the picked files cost.
+- **Archives in parts:** .zip.001, .z01 ... .zip, .7z.001, .part1.rar and the old .rar, .r00 names,
+  opened as one archive from any part. The links found on a page show the parts of one archive as
+  one row.
+- **Save as one zip:** the picked files go into one new zip instead of a folder of files, from any
+  of the formats above.
+- **Done screen:** how the files were checked (CRC-32, or size only), the entries left out, and a
+  note when programs (.exe, .bat, .msi and the like) came out of the archive.
+- **Parquet preview:** a .parquet file in an archive shows its columns with their types, the row
+  count and the first 200 rows. A file stored as it is in the archive is read in parts (its footer,
+  then the first rows), so a big one costs little to look at; a compressed one is read whole, up to
+  256 MB. Snappy, gzip and Zstandard pages are read; for Brotli, LZ4 and LZO only the columns are
+  shown.
+- **Russian and Ukrainian:** the extension now speaks 10 languages. It follows the browser, or
+  pick one in Settings > Language.
+- **Settings > Catch archive downloads** now catches every format above, with *Only when larger
+  than* (any size, 10 MB, 100 MB or 1 GB) to let small downloads go to the browser as usual.
+
+### Changed
+- The popup's *Works with* list and the welcome page show the new formats, and no "coming next"
+  group.
+- On a server that sends a file only from its start, a 7z, RAR, ISO or archive in parts says it
+  has to be downloaded normally. Those are read by asking for parts of the file, so there is no
+  one pass for them as there is for a zip, a tar or a .tar.gz.
+- An extracted folder is named after the archive without its extension or part number (backup.7z.001
+  goes into `backup`).
+- **Report it**, on the screen for a bug in LinkUnzip itself, opens linkunzip.app/report instead of
+  a new GitHub issue. The page shows everything the report holds (no link, no file names, sizes
+  only as powers of ten, the browser and the site only if ticked) and sends it only when you click
+  *Send*. What is kept and for how long: the privacy policy's *Problem reports*. *Copy details*
+  now gives the browser's main version and the operating system's name, without build numbers.
+- For a solid 7z the Cost Analysis also shows the most the picked files can take: a 7z doesn't say
+  where a file ends inside its block, so the amount is an estimate, and files that are nearly the
+  same cost more for the first of them.
+- Listing a RAR whose files sit far apart (big files) is about four times faster on a slow server:
+  each request fetches only the next header. A RAR with tens of thousands of files can still take a
+  while, since its headers can only be read one after another.
+- While an index is read, a 7z, RAR, tar or ISO shows how much of it has been read instead of
+  calling it "the zip's index".
+
+### Fixed
+- After the Windows helper was turned off (or wouldn't start), Resume, Start and Extract here on a
+  job the helper had worked on did nothing: the job now goes to the usual folder and the browser
+  extracts it.
+- Chrome's download bubble stayed hidden when the engine page stopped during an extraction into
+  Downloads.
+- A password typed in the toolbar popup was asked for again in the LinkUnzip window.
+- The popup kept showing the first error when a job went straight to a different one.
+- A double click on *Show the list*, *Try again* or *Use my login* started two reads, and closing
+  the archive stopped only one of them.
+- Ticks made while *Select all* was still counting the search results were lost.
+- A helper job cut off by a restart of the extension kept its percentage on the toolbar icon and
+  gave no notification.
+
 ## 1.4.2 - 2026-12-01 (extension only)
 
 ### Added

@@ -552,3 +552,20 @@ pre.values {
 .sentinel {
   height: 1px;
 }
+
+/* .parquet: each column's type under its name; empty values shown as a grey "null" */
+table.parquet th .type {
+  display: block;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+}
+table.parquet td.null {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.npy table.parquet-cols {
+  margin: 8px 0 0;
+}

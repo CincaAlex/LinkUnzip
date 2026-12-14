@@ -28,7 +28,8 @@ export function isTransient(e) {
 /** The wire form of an error: `{code, message, detail, http_status?}`. */
 export function describe(e) {
   if (e instanceof Coded) {
-    return { code: e.code, message: e.message, detail: e.detail || e.message, http_status: e.status };
+    // `info`: what the popup needs to offer the next step (a .tar.gz's size, for its choices).
+    return { code: e.code, message: e.message, detail: e.detail || e.message, http_status: e.status, ...(e.info ? { info: e.info } : {}) };
   }
   if (e?.name === "AbortError") return { code: "cancelled", message: "Stopped.", detail: "aborted" };
   const text = e?.message || String(e);

@@ -91,7 +91,11 @@ function findEocd(tail) {
   throw new Coded("not_zip", "no End Of Central Directory record found: this does not look like a ZIP file");
 }
 
-/** `{zip64Offset}` when a ZIP64 locator is there, else `{loc: {count, size, offset}}`. */
+/**
+ * `{zip64Offset, zip64Disk, disks}` when a ZIP64 locator is there, else `{loc: {count, size,
+ * offset, disk}, disks}`. `disks` is the number of parts of a split zip (1 for a normal one);
+ * offsets then count from the start of the part (`disk`) they are on.
+ */
 export function parseTail(tail) {
   const pos = findEocd(tail);
   const dv = view(tail);
@@ -104,15 +108,16 @@ export function parseTail(tail) {
   if (pos >= ZIP64_LOCATOR_LEN) {
     const l = pos - ZIP64_LOCATOR_LEN;
     if (dv.getUint32(l, true) === ZIP64_LOCATOR_SIG) {
-      if (dv.getUint32(l + 16, true) > 1) throw failed("multi-disk (split) ZIP archives are not supported");
-      return { zip64Offset: u64(dv, l + 8) };
+      const disks = Math.max(1, dv.getUint32(l + 16, true));
+      return { zip64Offset: u64(dv, l + 8), zip64Disk: dv.getUint32(l + 4, true), disks };
     }
   }
   if (total === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
     throw failed("the EOCD record says this is a ZIP64 archive, but there is no ZIP64 locator");
   }
-  if (thisDisk !== 0 || cdDisk !== 0 || onDisk !== total) throw failed("multi-disk (split) ZIP archives are not supported");
-  return { loc: { count: total, size: cdSize, offset: cdOffset } };
+  if (cdDisk > thisDisk) throw failed("the EOCD record says the central directory starts on a later part than the last one (corrupt archive)");
+  if (thisDisk === 0 && onDisk !== total) throw failed("the EOCD record's entry counts disagree (corrupt archive)");
+  return { loc: { count: total, size: cdSize, offset: cdOffset, disk: cdDisk }, disks: thisDisk + 1 };
 }
 
 export function parseZip64Eocd(rec) {
@@ -120,10 +125,11 @@ export function parseZip64Eocd(rec) {
   const dv = view(rec);
   if (dv.getUint32(0, true) !== ZIP64_EOCD_SIG) throw failed("ZIP64 locator points at something that is not a ZIP64 EOCD record");
   if (u64(dv, 4) < 44) throw failed("ZIP64 EOCD record has an invalid size field");
-  if (dv.getUint32(16, true) !== 0 || dv.getUint32(20, true) !== 0 || u64(dv, 24) !== u64(dv, 32)) {
-    throw failed("multi-disk (split) ZIP archives are not supported");
-  }
-  return { count: u64(dv, 32), size: u64(dv, 40), offset: u64(dv, 48) };
+  const thisDisk = dv.getUint32(16, true);
+  const cdDisk = dv.getUint32(20, true);
+  if (cdDisk > thisDisk) throw failed("the ZIP64 EOCD record says the central directory starts on a later part than the last one (corrupt archive)");
+  if (thisDisk === 0 && u64(dv, 24) !== u64(dv, 32)) throw failed("the ZIP64 EOCD record's entry counts disagree (corrupt archive)");
+  return { count: u64(dv, 32), size: u64(dv, 40), offset: u64(dv, 48), disk: cdDisk, disks: thisDisk + 1 };
 }
 
 // ------------------------------------------------------------------------------------------
@@ -169,6 +175,10 @@ function applyZip64(entry, buf, dv, extraStart, extraLen, needs) {
     if (csize != null) entry.csize = csize;
     const offset = next(needs.offset);
     if (offset != null) entry.offset = offset;
+    if (needs.disk) {
+      if (at + 4 > data + len) throw failed(`entry ${JSON.stringify(entry.name)}: ZIP64 extra field is too short for its part number`);
+      entry.disk = dv.getUint32(at, true);
+    }
     return;
   }
   throw failed(`entry ${JSON.stringify(entry.name)}: a size or offset is 0xFFFFFFFF but the entry has no ZIP64 extra field`);
@@ -193,6 +203,7 @@ export function parseCentralDirectory(buf, count) {
     const nameLen = dv.getUint16(pos + 28, true);
     const extraLen = dv.getUint16(pos + 30, true);
     const commentLen = dv.getUint16(pos + 32, true);
+    const disk16 = dv.getUint16(pos + 34, true);
     const offset32 = dv.getUint32(pos + 42, true);
     const total = CENTRAL_FIXED_LEN + nameLen + extraLen + commentLen;
     if (buf.length - pos < total) throw failed(`${where}: central directory is truncated inside an entry`);
@@ -208,8 +219,9 @@ export function parseCentralDirectory(buf, count) {
       time,
       date,
     };
-    const needs = { usize: uncomp32 === 0xffffffff, csize: comp32 === 0xffffffff, offset: offset32 === 0xffffffff };
-    if (needs.usize || needs.csize || needs.offset) applyZip64(entry, buf, dv, nameStart + nameLen, extraLen, needs);
+    if (disk16) entry.disk = disk16;
+    const needs = { usize: uncomp32 === 0xffffffff, csize: comp32 === 0xffffffff, offset: offset32 === 0xffffffff, disk: disk16 === 0xffff };
+    if (needs.usize || needs.csize || needs.offset || needs.disk) applyZip64(entry, buf, dv, nameStart + nameLen, extraLen, needs);
     if (method === 99) entry.aes = parseAesExtra(buf.subarray(nameStart + nameLen, nameStart + nameLen + extraLen));
     entries.push(entry);
     pos += total;
@@ -224,9 +236,37 @@ function sliceOf(buf, bufStart, offset, len) {
   return buf.subarray(rel, rel + len);
 }
 
+/**
+ * A split zip's entries say which part they start on and where in it: move them to their place
+ * in the parts seen as one file (`starts[i]`: where part i starts). Normal zips have no parts.
+ */
+function placeOnParts(entries, starts) {
+  if (!starts) return entries;
+  for (const e of entries) {
+    const disk = e.disk || 0;
+    if (disk >= starts.length) throw failed(`entry ${JSON.stringify(e.name)} says it starts on part ${disk + 1}, but the archive has ${starts.length} parts (corrupt archive)`);
+    e.offset += starts[disk];
+  }
+  return entries;
+}
+
 /** An index read earlier (`raw` from readIndex), parsed again without fetching anything. */
 export function indexFromRaw(raw) {
-  return { entries: raw.count ? parseCentralDirectory(raw.cd, raw.count) : [], centralDirOffset: raw.offset, raw };
+  const entries = raw.count ? placeOnParts(parseCentralDirectory(raw.cd, raw.count), raw.starts) : [];
+  return { entries, centralDirOffset: raw.offset, raw };
+}
+
+/**
+ * Where offsets on part `disk` are in `src`. A zip in one file (or one cut into pieces) has
+ * one part; a split zip has to be opened with all its parts, which the caller finds
+ * (`split_zip` says how many).
+ */
+function partMapper(src, disks) {
+  if (disks <= 1) return null;
+  if (src.split !== "disks" || src.parts?.length !== disks) {
+    throw Object.assign(new Coded("split_zip", `this is the last part of a zip split into ${disks} parts`, { detail: `disks ${disks}` }), { disks });
+  }
+  return src.parts.map((_, i) => src.partStart(i));
 }
 
 /**
@@ -249,22 +289,26 @@ export async function readIndex(src, { onProgress } = {}) {
     }
     throw e;
   }
+  const starts = partMapper(src, info.disks);
   let loc = info.loc;
   if (!loc) {
-    let rec = sliceOf(tail, tailStart, info.zip64Offset, ZIP64_EOCD_MIN_LEN);
+    const at = info.zip64Offset + (starts ? starts[info.zip64Disk] ?? Infinity : 0);
+    let rec = sliceOf(tail, tailStart, at, ZIP64_EOCD_MIN_LEN);
     if (!rec) {
-      if (info.zip64Offset + ZIP64_EOCD_MIN_LEN > size) throw failed("the ZIP64 locator points outside the file");
-      rec = await src.getBytes(info.zip64Offset, info.zip64Offset + ZIP64_EOCD_MIN_LEN - 1);
+      if (at + ZIP64_EOCD_MIN_LEN > size) throw failed("the ZIP64 locator points outside the file");
+      rec = await src.getBytes(at, at + ZIP64_EOCD_MIN_LEN - 1);
     }
     loc = parseZip64Eocd(rec);
+    if (loc.disks !== info.disks) throw failed("the ZIP64 records disagree on the number of parts (corrupt archive)");
   }
+  if (starts) loc = { ...loc, offset: loc.offset + starts[loc.disk] };
   if (loc.offset + loc.size > size) {
     throw failed(`the central directory (offset ${loc.offset}, ${loc.size} bytes) lies outside the ${size}-byte file`);
   }
   if (loc.size > MAX_CENTRAL_DIR_BYTES) {
     throw new Coded("too_big", `the zip's index is ${Math.round(loc.size / 1048576)} MB, too big to read in the browser. The LinkUnzip command line can handle it.`);
   }
-  if (loc.count === 0) return { entries: [], centralDirOffset: loc.offset, raw: { cd: new Uint8Array(0), count: 0, offset: loc.offset } };
+  if (loc.count === 0) return { entries: [], centralDirOffset: loc.offset, raw: { cd: new Uint8Array(0), count: 0, offset: loc.offset, starts } };
   let cd = sliceOf(tail, tailStart, loc.offset, loc.size);
   if (cd) cd = cd.slice();
   else {
@@ -275,7 +319,8 @@ export async function readIndex(src, { onProgress } = {}) {
       onProgress?.(received, loc.size);
     });
   }
-  return { entries: parseCentralDirectory(cd, loc.count), centralDirOffset: loc.offset, raw: { cd, count: loc.count, offset: loc.offset } };
+  const entries = placeOnParts(parseCentralDirectory(cd, loc.count), starts);
+  return { entries, centralDirOffset: loc.offset, raw: { cd, count: loc.count, offset: loc.offset, starts } };
 }
 
 /** Is this a web page rather than the file? `<` first means markup, `P` (of "PK") means a zip. */
